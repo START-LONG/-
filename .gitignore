@@ -1,0 +1,10 @@
+# 构建产物与发布文件（请通过 GitHub Releases 分发）
+/表盘时钟.exe
+/表盘时钟.exe.config
+/安装包/
+*.log
+*.user
+
+# 临时预览
+/src/preview_*.png
+/src/crop*.png
