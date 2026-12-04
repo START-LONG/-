@@ -15,13 +15,13 @@
 
 ## 安装
 
-1. 打开 [Releases](../../releases) 页面，下载最新的 `表盘时钟安装包.exe`
+1. 打开 [Releases](../../releases) 页面，下载最新的安装包（`.exe` 文件）
 2. 双击运行，按向导安装（无需管理员权限）
 3. 安装完成后自动在**桌面**和**开始菜单**创建「表盘时钟」快捷方式
 
 - 安装目录：`%LOCALAPPDATA%\Programs\BiaoPanClock`
 - 卸载：Windows 设置 → 应用 → 表盘时钟；卸载时可选择是否保留个人设置
-- 支持静默安装：`表盘时钟安装包.exe --install`；静默卸载：`Uninstall.exe --uninstall --silent`
+- 支持静默安装：安装包 `--install`；静默卸载：`Uninstall.exe --uninstall --silent`
 
 ## 使用提示
 
