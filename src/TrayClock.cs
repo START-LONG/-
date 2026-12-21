@@ -29,7 +29,7 @@ namespace BiaoPanClock
     {
         private const string MutexName = "BiaoPanClock_SingleInstance_v1";
 
-        public const string AppVersion = "1.2.0";
+        public const string AppVersion = "1.3.0";
         public const string RepoOwner = "START-LONG";
         public const string RepoName = "-";
         public const string RepoUrl = "https://github.com/START-LONG/-";
@@ -465,6 +465,11 @@ namespace BiaoPanClock
         public string LastUpdateCheck = "";
         public string LastNotifiedVersion = "";
 
+        public bool ShowNotesOnStart = false;
+        public string NotesTheme = "light";
+        public int NotesX = int.MinValue;
+        public int NotesY = int.MinValue;
+
         public int WinX = int.MinValue;
         public int WinY = int.MinValue;
         public int WinW = 0;
@@ -539,6 +544,10 @@ namespace BiaoPanClock
                             case "autocheck": s.AutoCheckUpdates = v == "1"; break;
                             case "lastupdatecheck": s.LastUpdateCheck = v; break;
                             case "lastnotifiedversion": s.LastNotifiedVersion = v; break;
+                            case "shownotesonstart": s.ShowNotesOnStart = v == "1"; break;
+                            case "notestheme": s.NotesTheme = v; break;
+                            case "notesx": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.NotesX); break;
+                            case "notesy": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.NotesY); break;
                             case "winx": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.WinX); break;
                             case "winy": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.WinY); break;
                             case "winw": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.WinW); break;
@@ -599,6 +608,10 @@ namespace BiaoPanClock
                 sb.AppendLine("autoCheck=" + (AutoCheckUpdates ? "1" : "0"));
                 sb.AppendLine("lastUpdateCheck=" + LastUpdateCheck);
                 sb.AppendLine("lastNotifiedVersion=" + LastNotifiedVersion);
+                sb.AppendLine("showNotesOnStart=" + (ShowNotesOnStart ? "1" : "0"));
+                sb.AppendLine("notesTheme=" + NotesTheme);
+                sb.AppendLine("notesX=" + NotesX.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("notesY=" + NotesY.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("winX=" + WinX.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("winY=" + WinY.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("winW=" + WinW.ToString(CultureInfo.InvariantCulture));
@@ -660,6 +673,7 @@ namespace BiaoPanClock
         private readonly Action openSettings;
         private readonly Action exitRequest;
         private readonly Action saveBounds;
+        private readonly Action openNotes;
         private readonly Timer timer;
         private readonly Timer boundsTimer;
 
@@ -674,8 +688,10 @@ namespace BiaoPanClock
         private bool hoverChrome;
         private bool hoverGear;
         private bool hoverClose;
+        private bool hoverNotes;
         private Rectangle gearRect;
         private Rectangle closeRect;
+        private Rectangle notesRect;
         private const int ChromeSize = 34;
 
         private static readonly Dictionary<string, Font> fontCache = new Dictionary<string, Font>();
@@ -710,12 +726,13 @@ namespace BiaoPanClock
         private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, IntPtr pptDst,
             ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
 
-        public ClockForm(Settings s, Action openSettings, Action exitRequest, Action saveBounds)
+        public ClockForm(Settings s, Action openSettings, Action exitRequest, Action saveBounds, Action openNotes)
         {
             S = s;
             this.openSettings = openSettings;
             this.exitRequest = exitRequest;
             this.saveBounds = saveBounds;
+            this.openNotes = openNotes;
 
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -819,6 +836,7 @@ namespace BiaoPanClock
             int gap = (int)(6 * Program.UiScale);
             closeRect = new Rectangle(ClientSize.Width - margin - cs, margin, cs, cs);
             gearRect = new Rectangle(closeRect.Left - gap - cs, margin, cs, cs);
+            notesRect = new Rectangle(gearRect.Left - gap - cs, margin, cs, cs);
         }
 
         // ---------- 事件 ----------
@@ -859,6 +877,7 @@ namespace BiaoPanClock
             hoverChrome = false;
             hoverGear = false;
             hoverClose = false;
+            hoverNotes = false;
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -867,8 +886,10 @@ namespace BiaoPanClock
 
             bool gh = gearRect.Contains(e.Location);
             bool ch = closeRect.Contains(e.Location);
+            bool nh = notesRect.Contains(e.Location);
             hoverGear = gh;
             hoverClose = ch;
+            hoverNotes = nh;
 
             if (dragging)
             {
@@ -876,7 +897,7 @@ namespace BiaoPanClock
                 Location = new Point(sp.X - dragStartScreen.X, sp.Y - dragStartScreen.Y);
                 Cursor = Cursors.SizeAll;
             }
-            else if (gh || ch)
+            else if (gh || ch || nh)
             {
                 Cursor = Cursors.Hand;
             }
@@ -894,7 +915,7 @@ namespace BiaoPanClock
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            if (gearRect.Contains(e.Location) || closeRect.Contains(e.Location)) return;
+            if (gearRect.Contains(e.Location) || closeRect.Contains(e.Location) || notesRect.Contains(e.Location)) return;
             if (S.LockPosition) return;
             dragging = true;
             dragStartScreen = new Point(Cursor.Position.X - Location.X, Cursor.Position.Y - Location.Y);
@@ -916,7 +937,11 @@ namespace BiaoPanClock
         {
             base.OnMouseClick(e);
             if (e.Button != MouseButtons.Left) return;
-            if (gearRect.Contains(e.Location))
+            if (notesRect.Contains(e.Location))
+            {
+                if (openNotes != null) openNotes();
+            }
+            else if (gearRect.Contains(e.Location))
             {
                 if (openSettings != null) openSettings();
             }
@@ -929,7 +954,7 @@ namespace BiaoPanClock
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
             base.OnMouseDoubleClick(e);
-            if (gearRect.Contains(e.Location) || closeRect.Contains(e.Location)) return;
+            if (gearRect.Contains(e.Location) || closeRect.Contains(e.Location) || notesRect.Contains(e.Location)) return;
             if (openSettings != null) openSettings();
         }
 
@@ -1133,6 +1158,7 @@ namespace BiaoPanClock
         private void DrawChrome(Graphics g)
         {
             if (!hoverChrome || dragging) return;
+            DrawChromeButton(g, notesRect, "\u2261", hoverNotes);
             DrawChromeButton(g, gearRect, "\u2699", hoverGear);
             DrawChromeButton(g, closeRect, "\u2715", hoverClose);
         }
@@ -1493,6 +1519,7 @@ namespace BiaoPanClock
 
         private ContextMenuStrip menu;
         private SettingsForm settingsForm;
+        private NotesForm notesForm;
         private Timer saveTimer;
         private Timer bootTimer;
         private Timer autoUpdateTimer;
@@ -1514,7 +1541,7 @@ namespace BiaoPanClock
             Program.LogDebug("loaded power=" + S.PowerEnabled + " " + S.PowerHour + ":" + S.PowerMinute +
                              " reminder=" + S.ReminderEnabled + " " + S.ReminderHour + ":" + S.ReminderMinute);
 
-            Clock = new ClockForm(S, OpenSettings, ExitApp, delegate { SaveSoon(); });
+            Clock = new ClockForm(S, OpenSettings, ExitApp, delegate { SaveSoon(); }, OpenNotes);
             Clock.VisibleChanged += delegate
             {
                 if (!Clock.Visible) NotifyHiddenOnce();
@@ -1544,6 +1571,8 @@ namespace BiaoPanClock
                     OpenSettings(tab);
                 }
                 if (testReminder) Scheduler.ShowTestReminder();
+                if (S.ShowNotesOnStart) OpenNotes();
+                if (Environment.GetEnvironmentVariable("BIAOPAN_TEST_NOTES") == "1") OpenNotes();
 
                 if (Environment.GetEnvironmentVariable("BIAOPAN_TEST_UPDATE") == "1")
                 {
@@ -1602,6 +1631,8 @@ namespace BiaoPanClock
             menu.Items.Clear();
 
             menu.Items.Add(Clock.Visible ? "隐藏表盘" : "显示表盘", null, delegate { ToggleClock(); });
+            int pendingNotes = NoteStore.CountPending();
+            menu.Items.Add(pendingNotes > 0 ? "待办便签（" + pendingNotes + " 项待办）…" : "待办便签…", null, delegate { OpenNotes(); });
             menu.Items.Add("表盘设置...", null, delegate { OpenSettings(0); });
             menu.Items.Add(new ToolStripSeparator());
 
@@ -1756,6 +1787,22 @@ namespace BiaoPanClock
                 settingsForm.Activate();
             }
             settingsForm.SelectTab(tab);
+        }
+
+        public void OpenNotes()
+        {
+            if (notesForm == null || notesForm.IsDisposed)
+            {
+                notesForm = new NotesForm(S, delegate { SaveSoon(); }, delegate { OpenSettings(0); });
+                notesForm.Show();
+            }
+            else
+            {
+                notesForm.Show();
+                if (notesForm.WindowState == FormWindowState.Minimized) notesForm.WindowState = FormWindowState.Normal;
+            }
+            notesForm.BringToFront();
+            notesForm.Activate();
         }
 
         public void OnSettingsChanged()
@@ -2066,6 +2113,7 @@ namespace BiaoPanClock
             if (Scheduler != null) Scheduler.Dispose();
             if (saveTimer != null) saveTimer.Dispose();
             if (bootTimer != null) bootTimer.Dispose();
+            if (notesForm != null && !notesForm.IsDisposed) notesForm.Dispose();
             Clock.Dispose();
             ExitThread();
         }
@@ -2568,6 +2616,7 @@ namespace BiaoPanClock
         private Label lblPowerNext;
         private CheckBox chkAuto, chkStartHidden, chkCloseToTray;
         private CheckBox chkAutoUpdate;
+        private CheckBox chkShowNotes;
 
         private bool loading = true;
         private int currentPage;
@@ -3096,15 +3145,15 @@ namespace BiaoPanClock
 
         private void BuildStartup(Panel p)
         {
-            Card c = NewCard(p, "启动与托盘", 20, 200);
+            Card c = NewCard(p, "启动与托盘", 20, 232);
 
-            chkAuto = MakeCheck(c, "开机自动启动（写入当前用户启动项）", 18, 48, 440);
+            chkAuto = MakeCheck(c, "开机自动启动（写入当前用户启动项）", 18, 46, 440);
             chkAuto.CheckedChanged += delegate { AutostartChanged(); };
 
-            chkStartHidden = MakeCheck(c, "开机启动时直接隐藏到托盘", 18, 82, 440);
+            chkStartHidden = MakeCheck(c, "开机启动时直接隐藏到托盘", 18, 78, 440);
             chkStartHidden.CheckedChanged += delegate { AutostartChanged(); };
 
-            chkCloseToTray = MakeCheck(c, "关闭表盘窗口时隐藏到托盘（而不是退出程序）", 18, 116, 500);
+            chkCloseToTray = MakeCheck(c, "关闭表盘窗口时隐藏到托盘（而不是退出程序）", 18, 110, 500);
             chkCloseToTray.CheckedChanged += delegate
             {
                 if (loading) return;
@@ -3112,12 +3161,20 @@ namespace BiaoPanClock
                 S.Save();
             };
 
+            chkShowNotes = MakeCheck(c, "启动时显示待办便签", 18, 142, 440);
+            chkShowNotes.CheckedChanged += delegate
+            {
+                if (loading) return;
+                S.ShowNotesOnStart = chkShowNotes.Checked;
+                S.Save();
+            };
+
             Label lp = Gui.Label("程序路径：" + Application.ExecutablePath, Color.FromArgb(156, 163, 175), 8f, false);
-            lp.SetBounds(18, 152, 620, 24);
+            lp.SetBounds(18, 180, 620, 24);
             lp.AutoEllipsis = true;
             c.Controls.Add(lp);
 
-            Card c2 = NewCard(p, "设置文件", 236, 116);
+            Card c2 = NewCard(p, "设置文件", 268, 116);
             Label l2 = Gui.Label(Settings.ConfigPath, Color.FromArgb(156, 163, 175), 8f, false);
             l2.SetBounds(18, 48, 500, 24);
             l2.AutoEllipsis = true;
@@ -3137,7 +3194,7 @@ namespace BiaoPanClock
             c2.Controls.Add(open);
 
             // 关于与更新
-            Card c3 = NewCard(p, "关于与更新", 368, 186);
+            Card c3 = NewCard(p, "关于与更新", 400, 186);
             Label lv = Gui.Label("当前版本：v" + Program.AppVersion, Gui.TextPrimary, 9.5f, true);
             lv.SetBounds(18, 48, 320, 24);
             c3.Controls.Add(lv);
@@ -3459,6 +3516,7 @@ namespace BiaoPanClock
                 chkStartHidden.Checked = S.StartHidden;
                 chkCloseToTray.Checked = S.CloseToTray;
                 chkAutoUpdate.Checked = S.AutoCheckUpdates;
+                chkShowNotes.Checked = S.ShowNotesOnStart;
 
                 UpdateDialImageUI();
             }
