@@ -239,7 +239,7 @@ namespace BiaoPanSetup
                 using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Paths.UninstallKey))
                 {
                     k.SetValue("DisplayName", "表盘时钟", RegistryValueKind.String);
-                    k.SetValue("DisplayVersion", "1.2.0", RegistryValueKind.String);
+                    k.SetValue("DisplayVersion", "1.3.0", RegistryValueKind.String);
                     k.SetValue("Publisher", "表盘时钟", RegistryValueKind.String);
                     k.SetValue("InstallLocation", Paths.InstallDir, RegistryValueKind.String);
                     k.SetValue("DisplayIcon", Paths.InstalledExe + ",0", RegistryValueKind.String);
