@@ -8,8 +8,10 @@
 //        /resource:表盘时钟.exe,app.exe /resource:...exe.config,app.exe.config
 // ============================================================
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -239,7 +241,7 @@ namespace BiaoPanSetup
                 using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Paths.UninstallKey))
                 {
                     k.SetValue("DisplayName", "表盘时钟", RegistryValueKind.String);
-                    k.SetValue("DisplayVersion", "1.3.0", RegistryValueKind.String);
+                    k.SetValue("DisplayVersion", "1.4.0", RegistryValueKind.String);
                     k.SetValue("Publisher", "表盘时钟", RegistryValueKind.String);
                     k.SetValue("InstallLocation", Paths.InstallDir, RegistryValueKind.String);
                     k.SetValue("DisplayIcon", Paths.InstalledExe + ",0", RegistryValueKind.String);
@@ -431,6 +433,94 @@ namespace BiaoPanSetup
         }
     }
 
+    // 带悬停 / 按压缩放动画的按钮（安装向导用，自包含实现）
+    public class AnimBtn : Button
+    {
+        private readonly Dictionary<string, float> vals = new Dictionary<string, float>();
+        private readonly Timer timer;
+        private bool hover, down;
+
+        public AnimBtn()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            Cursor = Cursors.Hand;
+            timer = new Timer();
+            timer.Interval = 15;
+            timer.Tick += delegate
+            {
+                bool ch = Step("h", hover && Enabled ? 1f : 0f, 0.28f) | Step("p", down && Enabled ? 1f : 0f, 0.42f);
+                if (ch) Invalidate();
+                else timer.Stop();
+            };
+        }
+
+        private float Get(string k) { float v; return vals.TryGetValue(k, out v) ? v : 0f; }
+        private bool Step(string k, float target, float speed)
+        {
+            float cur = Get(k);
+            float nx = cur + (target - cur) * speed;
+            if (Math.Abs(target - nx) < 0.02f) nx = target;
+            if (nx == cur) return false;
+            vals[k] = nx;
+            return true;
+        }
+        private void Kick() { if (timer != null && !timer.Enabled) timer.Start(); }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Kick(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = false; down = false; Kick(); }
+        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); down = true; Kick(); }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); down = false; Kick(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Kick(); }
+
+        private static Color Mix(Color a, Color b, float t)
+        {
+            return Color.FromArgb(a.A + (int)((b.A - a.A) * t), a.R + (int)((b.R - a.R) * t), a.G + (int)((b.G - a.G) * t), a.B + (int)((b.B - a.B) * t));
+        }
+        private static Color Dark(Color c, float f) { return Color.FromArgb(c.A, (int)(c.R * (1f - f)), (int)(c.G * (1f - f)), (int)(c.B * (1f - f))); }
+        private static GraphicsPath Round(RectangleF r, float rad)
+        {
+            float w = r.Width, h = r.Height, x = r.X, y = r.Y;
+            float d = Math.Min(Math.Min(rad * 2f, w), h);
+            GraphicsPath p = new GraphicsPath();
+            p.AddArc(x, y, d, d, 180, 90);
+            p.AddArc(x + w - d, y, d, d, 270, 90);
+            p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            p.AddArc(x, y + h - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Color canvas = (Parent != null && Parent.BackColor.A == 255) ? Parent.BackColor : Color.FromArgb(251, 250, 247);
+            g.Clear(canvas);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            float h = Get("h"), pr = Get("p");
+            Color baseCol = Enabled ? BackColor : Mix(BackColor, Color.FromArgb(230, 226, 220), 0.6f);
+            Color fill = Mix(Mix(baseCol, Dark(baseCol, 0.08f), h), Dark(baseCol, 0.17f), pr);
+            float k = Math.Max(1f, Program.UiScale);
+            RectangleF r = new RectangleF(1.5f, 1.5f, Width - 3f, Height - 3f);
+            float s = 1f + 0.018f * h - 0.075f * pr;
+            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
+            r = new RectangleF(cx - r.Width * s / 2f, cy - r.Height * s / 2f, r.Width * s, r.Height * s);
+            using (GraphicsPath path = Round(r, 9f * k))
+            using (SolidBrush b = new SolidBrush(fill))
+                g.FillPath(b, path);
+            Color tc = Enabled ? ForeColor : Color.FromArgb(150, 144, 136);
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                sf.FormatFlags = StringFormatFlags.NoWrap;
+                using (SolidBrush b = new SolidBrush(tc))
+                    g.DrawString(Text, Font, b, r, sf);
+            }
+        }
+    }
+
     public class SetupForm : Form
     {
         private readonly Label lblStatus;
@@ -455,7 +545,7 @@ namespace BiaoPanSetup
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(480, 330);
             Font = new Font("Microsoft YaHei UI", 9f);
-            BackColor = Color.White;
+            BackColor = Color.FromArgb(251, 250, 247);
             AutoScaleMode = AutoScaleMode.None;
 
             PictureBox pic = new PictureBox();
@@ -474,38 +564,38 @@ namespace BiaoPanSetup
             Label title = new Label();
             title.Text = "表盘时钟";
             title.Font = new Font("Microsoft YaHei UI", 17f, FontStyle.Bold);
-            title.ForeColor = Color.FromArgb(17, 24, 39);
+            title.ForeColor = Color.FromArgb(36, 33, 30);
             title.SetBounds(90, 20, 340, 36);
             Controls.Add(title);
 
             Label sub = new Label();
-            sub.Text = "悬浮圆形桌面钟表 · 安装程序";
-            sub.ForeColor = Color.FromArgb(107, 114, 128);
+            sub.Text = "晨间 · 悬浮桌面钟表 · 安装程序";
+            sub.ForeColor = Color.FromArgb(110, 104, 97);
             sub.SetBounds(92, 56, 340, 22);
             Controls.Add(sub);
 
             Label lp = new Label();
             lp.Text = "安装位置";
-            lp.ForeColor = Color.FromArgb(107, 114, 128);
+            lp.ForeColor = Color.FromArgb(110, 104, 97);
             lp.SetBounds(24, 100, 80, 18);
             Controls.Add(lp);
 
             Label lblPath = new Label();
             lblPath.Text = Paths.InstallDir;
-            lblPath.ForeColor = Color.FromArgb(107, 114, 128);
+            lblPath.ForeColor = Color.FromArgb(110, 104, 97);
             lblPath.SetBounds(24, 120, 432, 20);
             lblPath.AutoEllipsis = true;
             Controls.Add(lblPath);
 
             Label hint = new Label();
             hint.Text = "安装完成后会自动在桌面和开始菜单创建快捷方式。";
-            hint.ForeColor = Color.FromArgb(107, 114, 128);
+            hint.ForeColor = Color.FromArgb(110, 104, 97);
             hint.SetBounds(24, 146, 432, 20);
             Controls.Add(hint);
 
             chkRun = new CheckBox();
             chkRun.Text = "安装完成后立即运行表盘时钟";
-            chkRun.ForeColor = Color.FromArgb(17, 24, 39);
+            chkRun.ForeColor = Color.FromArgb(36, 33, 30);
             chkRun.Checked = true;
             chkRun.SetBounds(24, 174, 320, 24);
             Controls.Add(chkRun);
@@ -518,16 +608,14 @@ namespace BiaoPanSetup
 
             lblStatus = new Label();
             lblStatus.Text = "点击「安装」开始。";
-            lblStatus.ForeColor = Color.FromArgb(107, 114, 128);
+            lblStatus.ForeColor = Color.FromArgb(110, 104, 97);
             lblStatus.SetBounds(24, 234, 432, 22);
             lblStatus.AutoEllipsis = true;
             Controls.Add(lblStatus);
 
-            btnInstall = new Button();
+            btnInstall = new AnimBtn();
             btnInstall.Text = "安装";
-            btnInstall.FlatStyle = FlatStyle.Flat;
-            btnInstall.FlatAppearance.BorderSize = 0;
-            btnInstall.BackColor = Color.FromArgb(47, 111, 237);
+            btnInstall.BackColor = Color.FromArgb(201, 104, 74);
             btnInstall.ForeColor = Color.White;
             btnInstall.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
             btnInstall.Cursor = Cursors.Hand;
@@ -535,12 +623,10 @@ namespace BiaoPanSetup
             btnInstall.Click += InstallClick;
             Controls.Add(btnInstall);
 
-            btnExit = new Button();
+            btnExit = new AnimBtn();
             btnExit.Text = "退出";
-            btnExit.FlatStyle = FlatStyle.Flat;
-            btnExit.FlatAppearance.BorderSize = 0;
-            btnExit.BackColor = Color.FromArgb(243, 244, 246);
-            btnExit.ForeColor = Color.FromArgb(55, 65, 81);
+            btnExit.BackColor = Color.FromArgb(240, 234, 226);
+            btnExit.ForeColor = Color.FromArgb(74, 68, 62);
             btnExit.Cursor = Cursors.Hand;
             btnExit.SetBounds(394, 272, 62, 38);
             btnExit.Click += delegate { Close(); };
