@@ -9,12 +9,55 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Windows.Forms;
 
 namespace BiaoPanClock
 {
+    // ------------------------------------------------------------
+    //  日期工具：便签的截止日（Due = yyyy-MM-dd 或空）与周历
+    // ------------------------------------------------------------
+    public static class NoteDates
+    {
+        public static readonly string[] WeekCn = { "周日", "周一", "周二", "周三", "周四", "周五", "周六" };
+
+        public static string Key(DateTime d)
+        {
+            return d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        }
+
+        public static bool TryParse(string s, out DateTime d)
+        {
+            d = default(DateTime);
+            if (string.IsNullOrEmpty(s)) return false;
+            return DateTime.TryParseExact(s.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out d);
+        }
+
+        // 以周一为一周的开始
+        public static DateTime WeekStart(DateTime d)
+        {
+            int diff = ((int)d.DayOfWeek + 6) % 7;
+            return d.Date.AddDays(-diff);
+        }
+
+        public static bool IsOverdue(NoteItem n, DateTime now)
+        {
+            if (n.Done) return false;
+            DateTime d;
+            bool hasDue = TryParse(n.Due, out d);
+            if (hasDue)
+            {
+                if (d.Date < now.Date) return true;
+                if (d.Date > now.Date) return false;
+            }
+            bool validTime = !string.IsNullOrEmpty(n.Time) && n.Time.Length == 5 && n.Time[2] == ':';
+            if (!validTime) return false;
+            return string.CompareOrdinal(now.ToString("HH:mm"), n.Time) > 0;
+        }
+    }
+
     // ------------------------------------------------------------
     //  数据
     // ------------------------------------------------------------
@@ -25,6 +68,7 @@ namespace BiaoPanClock
         public string Text = "";
         public string Desc = "";
         public string Time = "";
+        public string Due = "";   // 截止日 yyyy-MM-dd，空 = 未安排
         public bool Done;
         public int Prio;
         public int Color;
@@ -90,6 +134,7 @@ namespace BiaoPanClock
                     n.Text = Unesc(p[5]);
                     n.Desc = Unesc(p[6]);
                     n.Time = Unesc(p[7]);
+                    if (p.Length >= 9) n.Due = Unesc(p[8]);
                     n.Color = ((n.Color % 5) + 5) % 5;
                     list.Add(n);
                 }
@@ -108,7 +153,7 @@ namespace BiaoPanClock
                 foreach (NoteItem n in list)
                 {
                     sb.AppendLine("note=" + n.Id + "|" + n.Color + "|" + (n.Done ? "1" : "0") + "|" + n.Prio + "|" +
-                        Esc(n.Tag) + "|" + Esc(n.Text) + "|" + Esc(n.Desc) + "|" + Esc(n.Time));
+                        Esc(n.Tag) + "|" + Esc(n.Text) + "|" + Esc(n.Desc) + "|" + Esc(n.Time) + "|" + Esc(n.Due));
                 }
                 File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(true));
             }
@@ -139,7 +184,7 @@ namespace BiaoPanClock
         private class NV
         {
             public NoteItem N;
-            public RectangleF Rect, Check, Dot, Del, Prio, TextR, DescR, TimeR;
+            public RectangleF Rect, Check, Dot, Del, Prio, TextR, DescR, TimeR, DueR;
             public int Index;
             public float Tilt;
         }
@@ -151,31 +196,97 @@ namespace BiaoPanClock
         private readonly Timer timer;
         private readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
 
+        private class WeekRow
+        {
+            public int DayIndex;
+            public DateTime Date;
+            public RectangleF Rect, DayCol, ChipArea;
+            public List<NoteItem> Items = new List<NoteItem>();
+            public int MoreCount;
+            public RectangleF MoreRect;
+        }
+
         private TextBox editBox;
         private int editNoteId = -1;
-        private bool editIsDesc;
+        private int editKind; // 0 标题 / 1 备注 / 2 时间 / 3 截止日
         private bool dark;
         private string filter = "all";
+        private string view = "week";   // "week" 周历 / "cards" 卡片
+        private int weekOffset = 0;     // 相对本周的周偏移
         private float scrollY;
         private float contentH;
         private int hoverNoteId = -1;
         private int hoverPart = 0;
         private string hoverBtn = "";
         private int hoverFilter = -1;
+        private int hoverView = -1;
+        private string hoverWeekNav = "";
+        private int hoverWeekNote = -1;
+        private int hoverWeekDay = -2;
+        private NoteItem pressedNote;       // 按下但未松开的周历标签（未移动=点击，移动=拖动）
+        private PointF pressedPt;
+        private int pressedDayIndex = -1;
+        private bool chipDragActive;
+        private PointF chipDragPos;
+        private float chipGrabX, chipGrabY, dragChipW, dragChipH;
+        private int dragDropRow = -1;
+        private readonly AnimMap am = new AnimMap();
+        private Timer animTimer;
+        private string pressedBtn = "";     // 按下的自绘按钮（用于按压动画）
+        private int pressedCardNoteId = -1;
+        private int pressedCardPart = 0;
+        private List<WeekRow> weekRows = new List<WeekRow>();
         private bool dragging;
         private Point dragStart;
         private int lastSecond = -1;
         private List<NV> visuals = new List<NV>();
         private int nextId = 1;
 
-        private const float CardX = 14f, CardY = 14f, CardW = 972f, CardH = 632f;
+        private const float CardX = 0f, CardY = 0f, CardW = 1000f, CardH = 660f;
         private const float TitleH = 52f;
         private const float LeftW = 386f;
-        private const float DividerX = CardX + LeftW;   // 400
-        private const float GridY = 132f, GridH = 438f;
-        private const float FooterLineY = 584f;
+        private const float DividerX = CardX + LeftW;   // 386
+        private const float GridY = 128f, GridH = 428f;
+        private const float FooterLineY = 570f;
 
         private float K { get { return Program.UiScale; } }
+
+        public event EventHandler NotesChanged;
+
+        private void SaveNotes()
+        {
+            NoteStore.Save(notes);
+            if (NotesChanged != null)
+            {
+                try { NotesChanged(this, EventArgs.Empty); }
+                catch (Exception ex) { Program.LogError("SaveNotes.Notify", ex); }
+            }
+        }
+
+        public void ReloadFromStore()
+        {
+            if (editBox != null) CommitEdit(true);
+            List<NoteItem> fresh = NoteStore.Load();
+            notes.Clear();
+            notes.AddRange(fresh);
+            foreach (NoteItem n in notes) if (n.Id >= nextId) nextId = n.Id + 1;
+            Invalidate();
+        }
+
+        public void SavePosition()
+        {
+            S.NotesX = Left;
+            S.NotesY = Top;
+        }
+
+        public void ShowAndAdd()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            BringToFront();
+            Activate();
+            AddNote();
+        }
 
         public NotesForm(Settings s, Action saveSettings, Action openSettings)
         {
@@ -183,6 +294,7 @@ namespace BiaoPanClock
             this.saveSettings = saveSettings;
             this.openSettings = openSettings;
             dark = S.NotesTheme == "dark";
+            view = S.NotesView == "cards" ? "cards" : "week";
 
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -197,6 +309,7 @@ namespace BiaoPanClock
             try { AutoScaleMode = AutoScaleMode.None; } catch { }
 
             ClientSize = new Size((int)Math.Round(1000f * K), (int)Math.Round(660f * K));
+            UpdateWindowRegion();
 
             bool restored = false;
             if (S.NotesX != int.MinValue && S.NotesY != int.MinValue)
@@ -226,7 +339,7 @@ namespace BiaoPanClock
                 notes.Add(new NoteItem { Id = 2, Tag = "生活", Text = "给绿植浇水", Desc = "阳台那盆琴叶榕", Time = "12:00", Prio = 0, Done = true, Color = 1 });
                 notes.Add(new NoteItem { Id = 3, Tag = "灵感", Text = "试一版深色时钟", Desc = "低亮环境更耐看", Time = "16:00", Prio = 0, Done = false, Color = 2 });
                 notes.Add(new NoteItem { Id = 4, Tag = "工作", Text = "回复邮件 ×3", Desc = "", Time = "18:30", Prio = 1, Done = false, Color = 3 });
-                NoteStore.Save(notes);
+                SaveNotes();
             }
             foreach (NoteItem n in notes) if (n.Id >= nextId) nextId = n.Id + 1;
 
@@ -242,6 +355,96 @@ namespace BiaoPanClock
                 }
             };
             timer.Start();
+
+            animTimer = new Timer();
+            animTimer.Interval = 15;
+            animTimer.Tick += delegate
+            {
+                bool ch = AnimateStep();
+                if (ch) Invalidate();
+                else animTimer.Stop();
+            };
+        }
+
+        // ---------- 交互动画（悬停 / 按下缓动） ----------
+        private void KickAnim()
+        {
+            if (animTimer != null && !animTimer.Enabled) animTimer.Start();
+        }
+
+        private bool AnimateStep()
+        {
+            bool ch = false;
+            const float HS = 0.28f, PS = 0.40f;
+            ch |= am.Step("btn:add", hoverBtn == "add" ? 1f : 0f, HS);
+            ch |= am.Step("btn:close", hoverBtn == "close" ? 1f : 0f, HS);
+            ch |= am.Step("btn:theme", hoverBtn == "theme" ? 1f : 0f, HS);
+            ch |= am.Step("btn:gear", hoverBtn == "gear" ? 1f : 0f, HS);
+            ch |= am.Step("pr:add", pressedBtn == "add" ? 1f : 0f, PS);
+            ch |= am.Step("pr:close", pressedBtn == "close" ? 1f : 0f, PS);
+            ch |= am.Step("pr:theme", pressedBtn == "theme" ? 1f : 0f, PS);
+            ch |= am.Step("pr:gear", pressedBtn == "gear" ? 1f : 0f, PS);
+            for (int i = 0; i < 2; i++)
+            {
+                ch |= am.Step("btn:view" + i, hoverView == i ? 1f : 0f, HS);
+                ch |= am.Step("pr:view" + i, pressedBtn == "view" + i ? 1f : 0f, PS);
+            }
+            for (int i = 0; i < 3; i++)
+            {
+                ch |= am.Step("btn:flt" + i, hoverFilter == i ? 1f : 0f, HS);
+                ch |= am.Step("pr:flt" + i, pressedBtn == "flt" + i ? 1f : 0f, PS);
+            }
+            ch |= am.Step("btn:prev", hoverWeekNav == "prev" ? 1f : 0f, HS);
+            ch |= am.Step("btn:next", hoverWeekNav == "next" ? 1f : 0f, HS);
+            ch |= am.Step("btn:wkreset", hoverWeekNav == "reset" ? 1f : 0f, HS);
+            ch |= am.Step("pr:prev", pressedBtn == "prev" ? 1f : 0f, PS);
+            ch |= am.Step("pr:next", pressedBtn == "next" ? 1f : 0f, PS);
+
+            for (int i = 0; i < 8; i++)
+            {
+                ch |= am.Step("day:" + i, (view == "week" && hoverWeekDay == i && hoverWeekNote < 0) ? 1f : 0f, HS);
+                ch |= am.Step("drop:" + i, (view == "week" && chipDragActive && dragDropRow == i) ? 1f : 0f, 0.35f);
+                ch |= am.Step("dayp:" + i, pressedBtn == "day" + i ? 1f : 0f, PS);
+            }
+
+            // 动态 key（按便签 id）：悬停/按下（周历与卡片视图共用卡片动画）
+            if (hoverNoteId >= 0)
+            {
+                am.Touch("card:" + hoverNoteId);
+                if (hoverPart > 0) am.Touch("part:" + hoverNoteId + ":" + hoverPart);
+            }
+            if (pressedCardNoteId >= 0) am.Touch("partp:" + pressedCardNoteId + ":" + pressedCardPart);
+            if (pressedNote != null && chipDragActive) am.Touch("partp:" + pressedNote.Id + ":2");
+
+            string[] keys = am.Keys.ToArray();
+            foreach (string k in keys)
+            {
+                float target = 0f;
+                float speed = HS;
+                if (k.StartsWith("card:"))
+                {
+                    int id; int.TryParse(k.Substring(5), out id);
+                    target = (hoverNoteId == id) ? 1f : 0f;
+                }
+                else if (k.StartsWith("part:"))
+                {
+                    string[] seg = k.Split(':');
+                    int nid, pt;
+                    if (seg.Length == 3 && int.TryParse(seg[1], out nid) && int.TryParse(seg[2], out pt))
+                        target = (hoverNoteId == nid && hoverPart == pt) ? 1f : 0f;
+                }
+                else if (k.StartsWith("partp:"))
+                {
+                    string[] seg = k.Split(':');
+                    int nid, pt;
+                    if (seg.Length == 3 && int.TryParse(seg[1], out nid) && int.TryParse(seg[2], out pt))
+                        target = (pressedCardNoteId == nid && pressedCardPart == pt) ? 1f : 0f;
+                    speed = PS;
+                }
+                else continue;
+                ch |= am.Step(k, target, speed);
+            }
+            return ch;
         }
 
         // ---------- 字体 / 配色 ----------
@@ -327,13 +530,14 @@ namespace BiaoPanClock
         private float Rx() { return DividerX + 26f; }
         private float Rw() { return CardX + CardW - 26f - Rx(); }
         private RectangleF GridRect() { return new RectangleF(Rx(), GridY, Rw(), GridH); }
-        private RectangleF AddBtnRect() { return new RectangleF(Rx() + Rw() - 34f, 88f, 34f, 34f); }
+        // 头部控件统一基准线：y 88..116（高 28），与下方网格留 12px 间距
+        private RectangleF AddBtnRect() { return new RectangleF(Rx() + Rw() - 32f, 86f, 32f, 32f); }
         private float[] FilterW() { return new float[] { 48f, 62f, 62f }; }
         private RectangleF FilterContainer()
         {
             float total = 6f + 48f + 62f + 62f;
             RectangleF a = AddBtnRect();
-            return new RectangleF(a.X - 10f - total, 90f, total, 30f);
+            return new RectangleF(a.X - 8f - total, 88f, total, 28f);
         }
         private RectangleF FilterBtn(int idx)
         {
@@ -341,12 +545,65 @@ namespace BiaoPanClock
             RectangleF fc = FilterContainer();
             float x = fc.X + 3f;
             for (int i = 0; i < idx; i++) x += fw[i];
-            return new RectangleF(x, fc.Y + 3f, fw[idx], 24f);
+            return new RectangleF(x, fc.Y + 3f, fw[idx], 22f);
         }
         private static readonly string[] FilterKeys = { "all", "todo", "done" };
         private static readonly string[] FilterNames = { "全部", "进行中", "已完成" };
+        private static readonly string[] ViewKeys = { "week", "cards" };
+        private static readonly string[] ViewNames = { "周历", "卡片" };
+
+        // 视图切换（周历 / 卡片）
+        private RectangleF ViewContainer()
+        {
+            RectangleF fc = FilterContainer();
+            float total = 6f + 44f + 44f;
+            return new RectangleF(fc.X - 8f - total, 88f, total, 28f);
+        }
+        private RectangleF ViewBtn(int idx)
+        {
+            RectangleF vc = ViewContainer();
+            return new RectangleF(vc.X + 3f + idx * 44f, vc.Y + 3f, 44f, 22f);
+        }
+        private int HitView(PointF lp)
+        {
+            for (int i = 0; i < 2; i++) if (ViewBtn(i).Contains(lp)) return i;
+            return -1;
+        }
+        private void SetView(string v)
+        {
+            view = v == "cards" ? "cards" : "week";
+            S.NotesView = view;
+            scrollY = 0f;
+            if (saveSettings != null) saveSettings();
+            Invalidate();
+        }
+
+        // 周历顶部：< 周范围 >
+        private RectangleF WeekPrevRect() { return new RectangleF(596f, 91f, 22f, 22f); }
+        private RectangleF WeekNextRect() { return new RectangleF(622f, 91f, 22f, 22f); }
+        private RectangleF WeekLabelRect() { return new RectangleF(Rx() + 44f, 88f, 140f, 28f); }
 
         // ---------- 便签布局 ----------
+        private static NV MakeNoteNV(NoteItem n, RectangleF rect, int idx)
+        {
+            NV v = new NV();
+            v.N = n;
+            v.Index = idx;
+            v.Tilt = (idx % 2 == 1 ? 0.55f : -0.55f);
+            v.Rect = rect;
+            v.Dot = new RectangleF(rect.X + 13f, rect.Y + 15f, 14f, 14f);
+            v.Del = new RectangleF(rect.Right - 14f - 20f, rect.Y + 12f, 20f, 20f);
+            v.Check = new RectangleF(rect.X + 14f, rect.Y + 49f, 20f, 20f);
+            float tx = rect.X + 41f;
+            float tw = rect.Width - 41f - 14f;
+            v.TextR = new RectangleF(tx, rect.Y + 46f, tw, string.IsNullOrEmpty(n.Desc) ? 46f : 40f);
+            v.DescR = new RectangleF(tx, v.TextR.Bottom + 2f, tw, 20f);
+            v.Prio = new RectangleF(rect.Right - 14f - 58f, rect.Bottom - 30f, 58f, 22f);
+            v.TimeR = new RectangleF(rect.X + 10f, rect.Bottom - 30f, 60f, 22f);
+            v.DueR = new RectangleF(rect.X + 74f, rect.Bottom - 30f, 106f, 22f);
+            return v;
+        }
+
         private List<NV> BuildLayout()
         {
             List<NV> list = new List<NV>();
@@ -370,21 +627,7 @@ namespace BiaoPanClock
                 {
                     NoteItem n = filtered[i + c];
                     float h = c == 0 ? h0 : h1;
-                    NV v = new NV();
-                    v.N = n;
-                    v.Index = idx;
-                    v.Tilt = (idx % 2 == 1 ? 0.55f : -0.55f);
-                    v.Rect = new RectangleF(grid.X + c * (colW + 12f), grid.Y + curY - scrollY, colW, h);
-                    v.Dot = new RectangleF(v.Rect.X + 13f, v.Rect.Y + 15f, 14f, 14f);
-                    v.Del = new RectangleF(v.Rect.Right - 14f - 20f, v.Rect.Y + 12f, 20f, 20f);
-                    v.Check = new RectangleF(v.Rect.X + 14f, v.Rect.Y + 49f, 20f, 20f);
-                    float tx = v.Rect.X + 41f;
-                    float tw = colW - 41f - 14f;
-                    v.TextR = new RectangleF(tx, v.Rect.Y + 46f, tw, string.IsNullOrEmpty(n.Desc) ? 46f : 40f);
-                    v.DescR = new RectangleF(tx, v.TextR.Bottom + 2f, tw, 20f);
-                    v.Prio = new RectangleF(v.Rect.Right - 14f - 58f, v.Rect.Bottom - 30f, 58f, 22f);
-                    v.TimeR = new RectangleF(v.Rect.X + 10f, v.Rect.Bottom - 30f, 60f, 22f);
-                    list.Add(v);
+                    list.Add(MakeNoteNV(n, new RectangleF(grid.X + c * (colW + 12f), grid.Y + curY - scrollY, colW, h), idx));
                     idx++;
                 }
                 curY += rowH + 12f;
@@ -404,6 +647,145 @@ namespace BiaoPanClock
             visuals = BuildLayout();
         }
 
+        // ---------- 周历布局：2 列日期方框，方框内直接放卡片页同款卡片 ----------
+        private static void SortDayItems(List<NoteItem> items)
+        {
+            items.Sort(delegate(NoteItem a, NoteItem b)
+            {
+                if (a.Done != b.Done) return a.Done ? 1 : -1;
+                return string.CompareOrdinal(a.Time ?? "", b.Time ?? "");
+            });
+        }
+
+        private void BuildWeekLayout(Graphics g)
+        {
+            weekRows = new List<WeekRow>();
+            visuals = new List<NV>();
+            DateTime today = DateTime.Today;
+            DateTime ws = NoteDates.WeekStart(today).AddDays(weekOffset * 7);
+            List<NoteItem> filtered = new List<NoteItem>();
+            foreach (NoteItem n in notes)
+            {
+                if (filter == "todo" && n.Done) continue;
+                if (filter == "done" && !n.Done) continue;
+                filtered.Add(n);
+            }
+            for (int i = 0; i < 7; i++)
+            {
+                WeekRow r = new WeekRow();
+                r.DayIndex = i;
+                r.Date = ws.AddDays(i);
+                foreach (NoteItem n in filtered)
+                {
+                    DateTime d;
+                    if (NoteDates.TryParse(n.Due, out d) && d.Date == r.Date) r.Items.Add(n);
+                }
+                SortDayItems(r.Items);
+                weekRows.Add(r);
+            }
+            List<NoteItem> und = new List<NoteItem>();
+            foreach (NoteItem n in filtered)
+            {
+                DateTime d;
+                if (!NoteDates.TryParse(n.Due, out d)) und.Add(n);
+            }
+            if (und.Count > 0)
+            {
+                SortDayItems(und);
+                WeekRow r = new WeekRow();
+                r.DayIndex = 7;
+                r.Items = und;
+                weekRows.Add(r);
+            }
+
+            RectangleF grid = GridRect();
+            float gap = 10f;
+            float colW = (grid.Width - gap) / 2f;
+            float cardW = colW - 20f;
+            const float headH = 44f;
+            const float addH = 26f;
+            const float cardGap = 8f;
+
+            int nBox = weekRows.Count;
+            int rows = (nBox + 1) / 2;
+            float[] bh = new float[nBox];
+            for (int i = 0; i < nBox; i++)
+            {
+                WeekRow r = weekRows[i];
+                float h = headH + 4f + addH + 6f;
+                if (r.Items.Count == 0) h += 46f;
+                else
+                    for (int k = 0; k < r.Items.Count; k++)
+                        h += (string.IsNullOrEmpty(r.Items[k].Desc) ? 132f : 154f) + cardGap;
+                bh[i] = h - cardGap;
+            }
+            float[] rowH = new float[rows];
+            for (int i = 0; i < nBox; i++) rowH[i / 2] = Math.Max(rowH[i / 2], bh[i]);
+
+            float y = grid.Y - scrollY;
+            for (int ri = 0; ri < rows; ri++)
+            {
+                for (int c = 0; c < 2; c++)
+                {
+                    int bi = ri * 2 + c;
+                    if (bi >= nBox) continue;
+                    WeekRow r = weekRows[bi];
+                    r.Rect = new RectangleF(grid.X + c * (colW + gap), y, colW, rowH[ri]);
+                    r.DayCol = new RectangleF(r.Rect.X + 14f, r.Rect.Y + 10f, colW - 28f, 28f);
+                }
+                y += rowH[ri] + gap;
+            }
+            contentH = rows > 0 ? (y - gap - (grid.Y - scrollY)) : 0f;
+
+            int idx = 0;
+            foreach (WeekRow r in weekRows)
+            {
+                float cy = r.Rect.Y + headH + 2f;
+                r.ChipArea = new RectangleF(r.Rect.X + 10f, cy, cardW, Math.Max(0f, r.Rect.Height - headH - addH - 6f));
+                for (int k = 0; k < r.Items.Count; k++)
+                {
+                    NoteItem n = r.Items[k];
+                    float ch = string.IsNullOrEmpty(n.Desc) ? 132f : 154f;
+                    visuals.Add(MakeNoteNV(n, new RectangleF(r.Rect.X + 10f, cy, cardW, ch), idx));
+                    cy += ch + cardGap;
+                    idx++;
+                }
+            }
+        }
+
+        private void EnsureWeekLayout()
+        {
+            using (Graphics g = CreateGraphics()) BuildWeekLayout(g);
+        }
+
+        private WeekRow HitWeekRow(PointF lp)
+        {
+            foreach (WeekRow r in weekRows) if (r.Rect.Contains(lp)) return r;
+            return null;
+        }
+
+        private int HitWeekRowIndex(PointF lp)
+        {
+            for (int i = 0; i < weekRows.Count; i++) if (weekRows[i].Rect.Contains(lp)) return i;
+            return -1;
+        }
+
+        private void ResetChipPress()
+        {
+            pressedNote = null;
+            pressedDayIndex = -1;
+            chipDragActive = false;
+            dragDropRow = -1;
+        }
+
+        private void UpdateWindowRegion()
+        {
+            // 窗口按圆角裁形，去掉圆角卡片外的方形底框
+            if (ClientSize.Width < 10 || ClientSize.Height < 10) return;
+            using (GraphicsPath path = U.Rounded(new RectangleF(0, 0, ClientSize.Width, ClientSize.Height), 18f * K))
+                Region = new Region(path);
+        }
+
         // ---------- 绘制 ----------
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -415,24 +797,11 @@ namespace BiaoPanClock
             Pal p = BuildPal();
             DateTime now = DateTime.Now;
 
-            PaintBackground(g, p);
-
-            // 窗口卡片
-            RectangleF card = CardRect();
-            ShadowRound(g, card, 28f, p.Shadow, 3.2f);
-            FillRound(g, card, 28f, p.Surface);
-            StrokeRound(g, card, 28f, p.Stroke, 1f);
-
-            GraphicsState st = g.Save();
-            using (GraphicsPath clip = new GraphicsPath())
-            {
-                clip.AddPath(U.Rounded(Sc(card, K), 28f * K), false);
-                g.SetClip(clip);
-            }
+            g.Clear(p.Surface);
+            StrokeRound(g, new RectangleF(0.5f, 0.5f, 1000f - 1f, 660f - 1f), 17.5f, p.Stroke, 1f);
 
             PaintTitlebar(g, p);
 
-            // 分隔线
             using (Pen pen = new Pen(p.Stroke, 1f * K))
             {
                 g.DrawLine(pen, CardX * K, (CardY + TitleH) * K, (CardX + CardW) * K, (CardY + TitleH) * K);
@@ -443,8 +812,6 @@ namespace BiaoPanClock
             PaintRightPane(g, p);
             PaintNotes(g, p);
             PaintFooter(g, p);
-
-            g.Restore(st);
         }
 
         private void PaintBackground(Graphics g, Pal p)
@@ -542,22 +909,25 @@ namespace BiaoPanClock
             using (SolidBrush b = new SolidBrush(p.Ink3))
                 g.DrawString(status, sf, b, (sx + 11f) * K, (cy - 8f) * K, StringFormat.GenericTypographic);
 
-            PaintChromeBtn(g, p, GearBtn(), "\u2699", hoverBtn == "gear");
-            PaintChromeBtn(g, p, ThemeBtn(), dark ? "\u263E" : "\u2600", hoverBtn == "theme");
-            PaintChromeBtn(g, p, CloseBtn(), "\u2715", hoverBtn == "close");
+            PaintChromeBtn(g, p, GearBtn(), "\u2699", "gear");
+            PaintChromeBtn(g, p, ThemeBtn(), dark ? "\u263E" : "\u2600", "theme");
+            PaintChromeBtn(g, p, CloseBtn(), "\u2715", "close");
         }
 
-        private void PaintChromeBtn(Graphics g, Pal p, RectangleF r, string glyph, bool hover)
+        private void PaintChromeBtn(Graphics g, Pal p, RectangleF r, string glyph, string name)
         {
-            if (hover)
-                FillRound(g, r, 11f, Color.FromArgb(22, p.Ink.R, p.Ink.G, p.Ink.B));
+            float h = am.Get("btn:" + name);
+            float pr = am.Get("pr:" + name);
+            RectangleF rr = AnimMap.Scale(r, 1f + 0.06f * h - 0.14f * pr);
+            if (h > 0.01f)
+                FillRound(g, rr, 11f, Color.FromArgb((int)(26 * h), p.Ink.R, p.Ink.G, p.Ink.B));
             Font f = GetFont("Segoe UI Symbol", 15f, FontStyle.Regular);
-            using (SolidBrush b = new SolidBrush(hover ? p.Ink : p.Ink2))
+            using (SolidBrush b = new SolidBrush(U.Mix(p.Ink2, p.Ink, h)))
             using (StringFormat sfm = new StringFormat())
             {
                 sfm.Alignment = StringAlignment.Center;
                 sfm.LineAlignment = StringAlignment.Center;
-                g.DrawString(glyph, f, b, Sc(r, K), sfm);
+                g.DrawString(glyph, f, b, Sc(rr, K), sfm);
             }
         }
 
@@ -675,16 +1045,54 @@ namespace BiaoPanClock
         private void PaintRightPane(Graphics g, Pal p)
         {
             float rx = Rx();
-            float headerY = CardY + TitleH + 24f;
-            StringFormat typo = StringFormat.GenericTypographic;
 
             Font titleF = GetFont("Microsoft YaHei UI", 16f, FontStyle.Bold);
-            using (SolidBrush b = new SolidBrush(p.Ink))
-                g.DrawString("待办", titleF, b, rx * K, headerY * K, typo);
+            DrawLeftMid(g, "待办", titleF, p.Ink, new RectangleF(rx, 84f, 60f, 36f));
             float tw = Measure(g, "待办", titleF).Width / K;
-            using (SolidBrush b = new SolidBrush(p.Ink3))
-                g.DrawString("· " + notes.Count + " 张便签", GetFont("Microsoft YaHei UI", 12f, FontStyle.Regular), b,
-                    (rx + tw + 10f) * K, (headerY + 4f) * K, typo);
+
+            if (view == "week")
+            {
+                // 周范围 + 上一周 / 下一周
+                DateTime today = DateTime.Today;
+                DateTime ws = NoteDates.WeekStart(today).AddDays(weekOffset * 7);
+                DateTime we = ws.AddDays(6);
+                string lbl = (weekOffset == 0 ? "本周 · " : "") + ws.Month + "/" + ws.Day + " – " + we.Month + "/" + we.Day;
+                Font lf = GetFont("Microsoft YaHei UI", 11.5f, weekOffset == 0 ? FontStyle.Regular : FontStyle.Bold);
+                float wrh = am.Get("btn:wkreset");
+                Color lc = weekOffset == 0 ? U.Mix(p.Ink3, p.Ink, wrh) : U.Mix(p.AccentInk, p.Accent, wrh);
+                DrawLeftMid(g, lbl, lf, lc, WeekLabelRect());
+                DrawChevronBtn(g, p, WeekPrevRect(), true, "prev");
+                DrawChevronBtn(g, p, WeekNextRect(), false, "next");
+            }
+            else
+            {
+                DrawLeftMid(g, "· " + notes.Count + " 张便签", GetFont("Microsoft YaHei UI", 11.5f, FontStyle.Regular), p.Ink3,
+                    new RectangleF(rx + tw + 8f, 84f, 220f, 36f));
+            }
+
+            // 视图切换：周历 / 卡片
+            RectangleF vc = ViewContainer();
+            FillRound(g, vc, 10f, p.Surface2);
+            StrokeRound(g, vc, 10f, p.Stroke, 1f);
+            for (int i = 0; i < 2; i++)
+            {
+                RectangleF br = ViewBtn(i);
+                float h = am.Get("btn:view" + i);
+                float pr = am.Get("pr:view" + i);
+                RectangleF rb = AnimMap.Scale(br, 1f + 0.035f * h - 0.09f * pr);
+                bool on = view == ViewKeys[i];
+                if (on) FillRound(g, rb, 7f, p.Surface);
+                else if (h > 0.01f) FillRound(g, rb, 7f, Color.FromArgb((int)(24 * h), p.Ink.R, p.Ink.G, p.Ink.B));
+                using (StringFormat sf = new StringFormat())
+                {
+                    sf.Alignment = StringAlignment.Center;
+                    sf.LineAlignment = StringAlignment.Center;
+                    Color tc = on ? p.Ink : U.Mix(p.Ink3, p.Ink, h);
+                    using (SolidBrush b = new SolidBrush(tc))
+                        g.DrawString(ViewNames[i], GetFont("Microsoft YaHei UI", 11f, on ? FontStyle.Bold : FontStyle.Regular),
+                            b, Sc(rb, K), sf);
+                }
+            }
 
             // 筛选
             RectangleF fc = FilterContainer();
@@ -693,23 +1101,29 @@ namespace BiaoPanClock
             for (int i = 0; i < 3; i++)
             {
                 RectangleF br = FilterBtn(i);
+                float h = am.Get("btn:flt" + i);
+                float pr = am.Get("pr:flt" + i);
+                RectangleF rb = AnimMap.Scale(br, 1f + 0.035f * h - 0.09f * pr);
                 bool on = filter == FilterKeys[i];
-                if (on) FillRound(g, br, 7f, p.Surface);
+                if (on) FillRound(g, rb, 7f, p.Surface);
+                else if (h > 0.01f) FillRound(g, rb, 7f, Color.FromArgb((int)(24 * h), p.Ink.R, p.Ink.G, p.Ink.B));
                 using (StringFormat sf = new StringFormat())
                 {
                     sf.Alignment = StringAlignment.Center;
                     sf.LineAlignment = StringAlignment.Center;
-                    Color tc = on ? p.Ink : (hoverFilter == i ? p.Ink : p.Ink3);
+                    Color tc = on ? p.Ink : U.Mix(p.Ink3, p.Ink, h);
                     using (SolidBrush b = new SolidBrush(tc))
                         g.DrawString(FilterNames[i], GetFont("Microsoft YaHei UI", 11f, on ? FontStyle.Bold : FontStyle.Regular),
-                            b, Sc(br, K), sf);
+                            b, Sc(rb, K), sf);
                 }
             }
 
-            // 添加按钮
-            RectangleF addR = AddBtnRect();
-            ShadowRound(g, addR, 10f, p.Shadow, 0.9f);
-            FillRound(g, addR, 10f, hoverBtn == "add" ? p.AccentInk : p.Accent);
+            // 添加按钮（悬停放大提亮、按下缩小）
+            float ah = am.Get("btn:add");
+            float ap = am.Get("pr:add");
+            RectangleF addR = AnimMap.Scale(AddBtnRect(), 1f + 0.06f * ah - 0.13f * ap);
+            ShadowRound(g, addR, 10f, p.Shadow, 0.9f + 0.6f * ah);
+            FillRound(g, addR, 10f, U.Mix(p.Accent, p.AccentInk, Math.Max(ah, ap)));
             using (Pen pen = new Pen(Color.White, 2f * K))
             {
                 pen.StartCap = LineCap.Round;
@@ -722,35 +1136,195 @@ namespace BiaoPanClock
             }
         }
 
+        private void DrawLeftMid(Graphics g, string text, Font f, Color c, RectangleF rect)
+        {
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Near;
+                sf.LineAlignment = StringAlignment.Center;
+                sf.FormatFlags = StringFormatFlags.NoWrap;
+                using (SolidBrush b = new SolidBrush(c))
+                    g.DrawString(text, f, b, Sc(rect, K), sf);
+            }
+        }
+
+        private void DrawChevronBtn(Graphics g, Pal p, RectangleF r, bool left, string name)
+        {
+            float h = am.Get("btn:" + name);
+            float pr = am.Get("pr:" + name);
+            RectangleF rr = AnimMap.Scale(r, 1f + 0.07f * h - 0.14f * pr);
+            if (h > 0.01f) FillRound(g, rr, 7f, Color.FromArgb((int)(26 * h), p.Ink.R, p.Ink.G, p.Ink.B));
+            using (Pen pen = new Pen(U.Mix(p.Ink3, p.Accent, h), 1.8f * K))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                float cx = rr.X + rr.Width / 2f, cy = rr.Y + rr.Height / 2f;
+                float dx = left ? 2.5f : -2.5f;
+                PointF[] pts =
+                {
+                    new PointF((cx + dx) * K, (cy - 5f) * K),
+                    new PointF((cx - dx) * K, cy * K),
+                    new PointF((cx + dx) * K, (cy + 5f) * K)
+                };
+                g.DrawLines(pen, pts);
+            }
+        }
+
+        private void PaintWeek(Graphics g, Pal p)
+        {
+            DateTime today = DateTime.Today;
+            Font dayF = GetFont("Microsoft YaHei UI", 13f, FontStyle.Bold);
+            Font dateF = GetFont("Microsoft YaHei UI", 10f, FontStyle.Regular);
+            Font hintF = GetFont("Microsoft YaHei UI", 10.5f, FontStyle.Regular);
+            Font badgeF = GetFont("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            StringFormat typo = StringFormat.GenericTypographic;
+
+            for (int ri = 0; ri < weekRows.Count; ri++)
+            {
+                WeekRow r = weekRows[ri];
+                bool isStrip = r.DayIndex == 7;
+                bool isToday = !isStrip && r.Date == today;
+                float hv = am.Get("day:" + r.DayIndex);
+                float drop = am.Get("drop:" + r.DayIndex);
+                float prs = am.Get("dayp:" + r.DayIndex);
+                Color baseFill = isToday ? p.AccentSoft : p.Surface2;
+                Color rowFill = U.Mix(baseFill, Color.FromArgb(70, p.Accent.R, p.Accent.G, p.Accent.B), Math.Max(hv * 0.4f, drop));
+                float stMix = Math.Max(isToday ? 0.65f : 0f, Math.Max(hv * 0.9f, drop));
+                Color rowStroke = U.Mix(p.Stroke, p.Accent, Math.Min(1f, stMix));
+                float strokeW = 1f + 0.7f * drop;
+                RectangleF boxRect = AnimMap.Scale(r.Rect, 1f - 0.012f * prs);
+                FillRound(g, boxRect, 14f, rowFill);
+                StrokeRound(g, boxRect, 14f, rowStroke, strokeW);
+
+                float hx = r.Rect.X + 14f, hy = r.Rect.Y + 10f;
+                if (isStrip)
+                {
+                    using (SolidBrush b = new SolidBrush(U.Mix(p.Ink2, p.Accent, Math.Max(hv, drop) * 0.8f)))
+                        g.DrawString("未安排", dayF, b, hx * K, hy * K, typo);
+                    using (SolidBrush b = new SolidBrush(U.Mix(p.Ink3, p.Accent, hv)))
+                        g.DrawString(r.Items.Count == 0 ? "点这里新建，或把卡片拖进来" : "把卡片拖进来可清除日期", dateF, b, (hx + 52f) * K, (hy + 5f) * K, typo);
+                }
+                else
+                {
+                    string dayName = NoteDates.WeekCn[(int)r.Date.DayOfWeek];
+                    int dow = (int)r.Date.DayOfWeek;
+                    Color dayColor = U.Mix((dow == 0 || dow == 6) ? p.Ink2 : p.Ink, p.Accent, Math.Max(isToday ? 1f : 0f, Math.Max(hv * 0.85f, drop)));
+                    using (SolidBrush b = new SolidBrush(dayColor))
+                        g.DrawString(dayName, dayF, b, hx * K, hy * K, typo);
+                    using (SolidBrush b = new SolidBrush(isToday ? p.AccentInk : p.Ink3))
+                        g.DrawString(r.Date.Month + "/" + r.Date.Day, dateF, b, (hx + 36f) * K, (hy + 5f) * K, typo);
+                    if (isToday)
+                    {
+                        RectangleF badge = new RectangleF(hx + 82f, hy + 3f, 34f, 18f);
+                        FillRound(g, badge, 9f, p.Accent);
+                        using (StringFormat sf = new StringFormat())
+                        {
+                            sf.Alignment = StringAlignment.Center;
+                            sf.LineAlignment = StringAlignment.Center;
+                            using (SolidBrush b = new SolidBrush(Color.White))
+                                g.DrawString("今天", badgeF, b, Sc(badge, K), sf);
+                        }
+                    }
+                }
+
+                // 空白提示 / 底部「＋ 添加」
+                if (r.Items.Count == 0)
+                {
+                    string hint = drop > 0.35f
+                        ? (isStrip ? "松手：移回未安排" : (isToday ? "松手：安排到今天" : "松手：安排到 " + NoteDates.WeekCn[(int)r.Date.DayOfWeek]))
+                        : "＋ 点击添加";
+                    Color hc = drop > 0.35f ? p.Accent : U.Mix(p.Ink3, p.Accent, hv);
+                    using (StringFormat sf = new StringFormat())
+                    {
+                        sf.Alignment = StringAlignment.Center;
+                        sf.LineAlignment = StringAlignment.Center;
+                        RectangleF hr = new RectangleF(r.Rect.X + 12f, r.Rect.Y + 48f, r.Rect.Width - 24f, 34f);
+                        using (SolidBrush b = new SolidBrush(hc))
+                            g.DrawString(hint, hintF, b, Sc(hr, K), sf);
+                    }
+                }
+                else
+                {
+                    string addHint = drop > 0.35f ? "松手放到这里" : "＋ 添加";
+                    Color hc = drop > 0.35f ? p.Accent : U.Mix(p.Ink3, p.Ink, hv);
+                    using (StringFormat sf = new StringFormat())
+                    {
+                        sf.Alignment = StringAlignment.Center;
+                        sf.LineAlignment = StringAlignment.Center;
+                        RectangleF hr = new RectangleF(r.Rect.X + 12f, r.Rect.Bottom - 26f, r.Rect.Width - 24f, 20f);
+                        using (SolidBrush b = new SolidBrush(hc))
+                            g.DrawString(addHint, GetFont("Microsoft YaHei UI", 10f, FontStyle.Regular), b, Sc(hr, K), sf);
+                    }
+                }
+            }
+        }
+
+        private void PaintScrollbar(Graphics g, Pal p, RectangleF grid)
+        {
+            if (contentH <= grid.Height + 1f) return;
+            float trackX = grid.Right + 3f;
+            float trackH = grid.Height;
+            FillRound(g, new RectangleF(trackX, grid.Y, 4f, trackH), 2f, Color.FromArgb(18, p.Ink.R, p.Ink.G, p.Ink.B));
+            float thumbH = Math.Max(30f, trackH * grid.Height / contentH);
+            float maxScroll = contentH - grid.Height;
+            float t = maxScroll > 0 ? scrollY / maxScroll : 0f;
+            float thumbY = grid.Y + (trackH - thumbH) * t;
+            FillRound(g, new RectangleF(trackX, thumbY, 4f, thumbH), 2f, p.StrokeStrong);
+        }
+
         private void PaintNotes(Graphics g, Pal p)
         {
-            visuals = BuildLayout();
             RectangleF grid = GridRect();
+            if (view == "week")
+            {
+                BuildWeekLayout(g);
+                GraphicsState wst = g.Save();
+                g.SetClip(Sc(grid, K), CombineMode.Intersect);
+                PaintWeek(g, p);
+                foreach (NV v in visuals)
+                {
+                    bool srcDim = chipDragActive && pressedNote != null && v.N.Id == pressedNote.Id;
+                    if (srcDim)
+                    {
+                        Color nc = p.NoteColors[v.N.Color];
+                        FillRound(g, v.Rect, 18f, Color.FromArgb(40, nc.R, nc.G, nc.B));
+                        StrokeRound(g, v.Rect, 18f, Color.FromArgb(130, p.Accent.R, p.Accent.G, p.Accent.B), 1.4f);
+                    }
+                    else PaintNote(g, p, v);
+                }
+                if (chipDragActive && pressedNote != null)
+                {
+                    RectangleF gr = new RectangleF(chipDragPos.X - chipGrabX, chipDragPos.Y - chipGrabY, dragChipW, dragChipH);
+                    NV gv = MakeNoteNV(pressedNote, gr, 0);
+                    gv.Tilt = 0f;
+                    PaintNote(g, p, gv);
+                }
+                g.Restore(wst);
+                PaintScrollbar(g, p, grid);
+                return;
+            }
+            visuals = BuildLayout();
             GraphicsState st = g.Save();
             g.SetClip(Sc(grid, K), CombineMode.Intersect);
             foreach (NV v in visuals) PaintNote(g, p, v);
             g.Restore(st);
-
-            // 滚动条
-            if (contentH > grid.Height + 1f)
-            {
-                float trackX = grid.Right + 3f;
-                float trackH = grid.Height;
-                FillRound(g, new RectangleF(trackX, grid.Y, 4f, trackH), 2f, Color.FromArgb(18, p.Ink.R, p.Ink.G, p.Ink.B));
-                float thumbH = Math.Max(30f, trackH * grid.Height / contentH);
-                float maxScroll = contentH - grid.Height;
-                float t = maxScroll > 0 ? scrollY / maxScroll : 0f;
-                float thumbY = grid.Y + (trackH - thumbH) * t;
-                FillRound(g, new RectangleF(trackX, thumbY, 4f, thumbH), 2f, p.StrokeStrong);
-            }
+            PaintScrollbar(g, p, grid);
         }
 
         private void PaintNote(Graphics g, Pal p, NV v)
         {
             NoteItem n = v.N;
-            bool hovered = hoverNoteId == n.Id;
-            float lift = hovered ? -4f : 0f;
-            float tilt = hovered ? 0f : v.Tilt;
+            float hv = am.Get("card:" + n.Id);
+            float lift = -4f * hv;
+            float tilt = v.Tilt * (1f - hv);
+            float hChk = am.Get("part:" + n.Id + ":2"), pChk = am.Get("partp:" + n.Id + ":2");
+            float hDot = am.Get("part:" + n.Id + ":3"), pDot = am.Get("partp:" + n.Id + ":3");
+            float hDel = am.Get("part:" + n.Id + ":4"), pDel = am.Get("partp:" + n.Id + ":4");
+            float hPr = am.Get("part:" + n.Id + ":5"), pPr = am.Get("partp:" + n.Id + ":5");
+            float hTime = am.Get("part:" + n.Id + ":8");
+            float hDue = am.Get("part:" + n.Id + ":9");
+
             RectangleF r = new RectangleF(v.Rect.X, v.Rect.Y + lift, v.Rect.Width, v.Rect.Height);
             GraphicsState st = g.Save();
             if (tilt != 0f)
@@ -762,7 +1336,7 @@ namespace BiaoPanClock
                 g.TranslateTransform(-cx, -cy);
             }
 
-            ShadowRound(g, r, 18f, p.Shadow, hovered ? 2.0f : 1.1f);
+            ShadowRound(g, r, 18f, p.Shadow, 1.1f + 0.9f * hv);
             Color nc = p.NoteColors[n.Color];
             FillRound(g, r, 18f, nc);
             StrokeRound(g, r, 18f, dark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(70, 255, 255, 255), 1f);
@@ -770,58 +1344,56 @@ namespace BiaoPanClock
             Color inkC = p.NoteInk;
             Color faint = Color.FromArgb((int)(inkC.A * 0.58f), inkC.R, inkC.G, inkC.B);
 
-            // 颜色圆点
+            // 颜色圆点（悬停放大、按下回弹）
             float dotX = r.X + 15f, dotY = r.Y + 19f;
-            if (hovered && hoverPart == 3)
-            {
-                using (SolidBrush b = new SolidBrush(p.Accent))
-                    g.FillEllipse(b, (dotX - 1.5f) * K, (dotY - 1.5f) * K, 12f * K, 12f * K);
-            }
-            else
-            {
-                using (SolidBrush b = new SolidBrush(p.Accent))
-                    g.FillEllipse(b, dotX * K, dotY * K, 9f * K, 9f * K);
-            }
+            float ds = 1f + 0.28f * hDot - 0.18f * pDot;
+            float dw = 9f * ds;
+            using (SolidBrush b = new SolidBrush(U.Mix(p.Accent, p.AccentInk, hDot)))
+                g.FillEllipse(b, (dotX + 4.5f - dw / 2f) * K, (dotY + 4.5f - dw / 2f) * K, dw * K, dw * K);
 
             // 标签
             DrawSpaced(g, (n.Tag ?? "").ToUpperInvariant(), GetFont("Microsoft YaHei UI", 9.5f, FontStyle.Bold), faint, r.X + 30f, r.Y + 16f, 1.2f);
 
-            // 删除按钮
-            if (hovered)
+            // 删除按钮（随卡片悬停淡入）
+            if (hv > 0.03f)
             {
+                Color cf = Color.FromArgb((int)(faint.A * hv), faint.R, faint.G, faint.B);
                 RectangleF dr = new RectangleF(r.Right - 14f - 20f, r.Y + 12f, 20f, 20f);
-                if (hoverPart == 4) FillRound(g, dr, 6f, Color.FromArgb(18, 0, 0, 0));
+                float dls = 1f + 0.12f * hDel - 0.16f * pDel;
+                RectangleF drs = AnimMap.Scale(dr, dls);
+                if (hDel > 0.02f) FillRound(g, drs, 6f, Color.FromArgb((int)(22 * hDel), 0, 0, 0));
                 using (StringFormat sf = new StringFormat())
                 {
                     sf.Alignment = StringAlignment.Center;
                     sf.LineAlignment = StringAlignment.Center;
-                    using (SolidBrush b = new SolidBrush(hoverPart == 4 ? inkC : faint))
-                        g.DrawString("\u2715", GetFont("Segoe UI Symbol", 11f, FontStyle.Regular), b, Sc(dr, K), sf);
+                    using (SolidBrush b = new SolidBrush(U.Mix(cf, Color.FromArgb((int)(255 * hv), inkC.R, inkC.G, inkC.B), hDel)))
+                        g.DrawString("\u2715", GetFont("Segoe UI Symbol", 11f, FontStyle.Regular), b, Sc(drs, K), sf);
                 }
             }
 
             // 勾选框
             RectangleF cr = new RectangleF(r.X + 14f, r.Y + 49f, 20f, 20f);
+            RectangleF crs = AnimMap.Scale(cr, 1f + 0.12f * hChk - 0.18f * pChk);
             if (n.Done)
             {
-                FillRound(g, new RectangleF(cr.X + 1.5f, cr.Y + 1.5f, 17f, 17f), 5.5f, p.Accent);
+                FillRound(g, new RectangleF(crs.X + 1.5f, crs.Y + 1.5f, 17f, 17f), 5.5f, U.Mix(p.Accent, p.AccentInk, pChk));
                 using (Pen pen = new Pen(Color.White, 2.2f * K))
                 {
                     pen.StartCap = LineCap.Round;
                     pen.EndCap = LineCap.Round;
                     pen.LineJoin = LineJoin.Round;
                     PointF[] pts = {
-                        new PointF((cr.X + 6f) * K, (cr.Y + 10.5f) * K),
-                        new PointF((cr.X + 9f) * K, (cr.Y + 13.5f) * K),
-                        new PointF((cr.X + 14.5f) * K, (cr.Y + 7f) * K)
+                        new PointF((crs.X + 6f) * K, (crs.Y + 10.5f) * K),
+                        new PointF((crs.X + 9f) * K, (crs.Y + 13.5f) * K),
+                        new PointF((crs.X + 14.5f) * K, (crs.Y + 7f) * K)
                     };
                     g.DrawLines(pen, pts);
                 }
             }
             else
             {
-                StrokeRound(g, new RectangleF(cr.X + 1.5f, cr.Y + 1.5f, 17f, 17f), 5.5f,
-                    Color.FromArgb(120, inkC.R, inkC.G, inkC.B), 1.6f);
+                StrokeRound(g, new RectangleF(crs.X + 1.5f, crs.Y + 1.5f, 17f, 17f), 5.5f,
+                    U.Mix(Color.FromArgb(120, inkC.R, inkC.G, inkC.B), p.Accent, Math.Max(hChk, pChk)), 1.6f + 0.4f * hChk);
             }
 
             // 标题 + 备注
@@ -846,27 +1418,49 @@ namespace BiaoPanClock
             // 底部
             using (Pen pen = new Pen(p.NoteLine, 1f * K))
                 g.DrawLine(pen, (r.X + 15f) * K, (r.Bottom - 34f) * K, (r.Right - 15f) * K, (r.Bottom - 34f) * K);
-            using (SolidBrush b = new SolidBrush(faint))
+            bool overdue = NoteDates.IsOverdue(n, DateTime.Now);
+            Color timeColor = U.Mix(overdue ? p.AccentInk : faint, p.Accent, hTime);
+            using (SolidBrush b = new SolidBrush(timeColor))
                 g.DrawString(n.Time ?? "", GetFont("Microsoft YaHei UI", 10f, FontStyle.Regular), b,
                     (r.X + 15f) * K, (r.Bottom - 25f) * K, StringFormat.GenericTypographic);
+            if (overdue)
+            {
+                using (SolidBrush b = new SolidBrush(p.Accent))
+                    g.FillEllipse(b, (r.X + 47f) * K, (r.Bottom - 20.5f) * K, 5f * K, 5f * K);
+            }
+
+            // 截止日（周几 + 日期），双击可改
+            DateTime dd;
+            bool hasDue = NoteDates.TryParse(n.Due, out dd);
+            DateTime today = DateTime.Now.Date;
+            bool dueOverdue = !n.Done && hasDue && dd.Date < today;
+            bool dueToday = !n.Done && hasDue && dd.Date == today;
+            string dueTxt = hasDue ? (NoteDates.WeekCn[(int)dd.DayOfWeek] + " " + dd.Month + "/" + dd.Day) : "未安排";
+            Color dueColor = U.Mix(dueOverdue ? p.AccentInk : (dueToday ? p.Accent : faint), p.Accent, hDue);
+            Font dueF = GetFont("Microsoft YaHei UI", 10f, (dueOverdue || dueToday) ? FontStyle.Bold : FontStyle.Regular);
+            using (SolidBrush b = new SolidBrush(dueColor))
+                g.DrawString(dueTxt, dueF, b, (r.X + 76f) * K, (r.Bottom - 25f) * K, StringFormat.GenericTypographic);
 
             bool prio = n.Prio == 1;
             string ptxt = prio ? "优先" : "常规";
             Font pf = GetFont("Microsoft YaHei UI", 10f, FontStyle.Regular);
             float ptw = Measure(g, ptxt, pf).Width / K;
             float prX = r.Right - 15f;
-            using (SolidBrush b = new SolidBrush(prio ? p.Accent : faint))
+            Color prioC = U.Mix(prio ? p.Accent : faint, prio ? p.AccentInk : p.Accent, Math.Max(hPr, pPr));
+            using (SolidBrush b = new SolidBrush(prioC))
             {
                 g.DrawString(ptxt, pf, b, (prX - ptw) * K, (r.Bottom - 25f) * K, StringFormat.GenericTypographic);
                 float dx = prX - ptw - 10f;
+                float ps = 1f + 0.3f * hPr - 0.2f * pPr;
+                float pw = 5f * ps;
                 if (prio)
                 {
-                    g.FillEllipse(b, dx * K, (r.Bottom - 20.5f) * K, 5f * K, 5f * K);
+                    g.FillEllipse(b, (dx + 2.5f - pw / 2f) * K, (r.Bottom - 18f - pw / 2f) * K, pw * K, pw * K);
                 }
                 else
                 {
-                    using (SolidBrush lb = new SolidBrush(Color.FromArgb((int)(inkC.A * 0.4f), inkC.R, inkC.G, inkC.B)))
-                        g.FillEllipse(lb, dx * K, (r.Bottom - 20.5f) * K, 5f * K, 5f * K);
+                    using (SolidBrush lb = new SolidBrush(U.Mix(Color.FromArgb((int)(inkC.A * 0.4f), inkC.R, inkC.G, inkC.B), p.Accent, hPr)))
+                        g.FillEllipse(lb, (dx + 2.5f - pw / 2f) * K, (r.Bottom - 18f - pw / 2f) * K, pw * K, pw * K);
                 }
             }
 
@@ -888,8 +1482,8 @@ namespace BiaoPanClock
             StringFormat typo = StringFormat.GenericTypographic;
             Font lf = GetFont("Microsoft YaHei UI", 11f, FontStyle.Regular);
             using (SolidBrush b = new SolidBrush(p.Ink2))
-                g.DrawString("今日完成", lf, b, rx * K, (y + 3f) * K, typo);
-            float lw = Measure(g, "今日完成", lf).Width / K;
+                g.DrawString("已完成", lf, b, rx * K, (y + 3f) * K, typo);
+            float lw = Measure(g, "已完成", lf).Width / K;
 
             string num = done + " / " + total;
             Font nf = GetFont("Segoe UI", 15f, FontStyle.Regular);
@@ -937,7 +1531,7 @@ namespace BiaoPanClock
 
         private NV HitNote(PointF lp)
         {
-            EnsureLayout();
+            if (view == "cards") EnsureLayout();
             RectangleF grid = GridRect();
             if (!grid.Contains(lp)) return null;
             foreach (NV v in visuals)
@@ -959,8 +1553,16 @@ namespace BiaoPanClock
             if (v.Prio.Contains(p)) return 5;
             if (v.TextR.Contains(p)) return 6;
             if (v.DescR.Contains(p) && !string.IsNullOrEmpty(v.N.Desc)) return 7;
+            if (v.TimeR.Contains(p)) return 8;
+            if (v.DueR.Contains(p)) return 9;
             if (v.Rect.Contains(p)) return 1;
             return 0;
+        }
+
+        private bool InTitleBar(PointF lp)
+        {
+            RectangleF card = CardRect();
+            return lp.Y >= card.Y && lp.Y < CardY + TitleH && lp.X >= card.X && lp.X <= card.Right;
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -973,40 +1575,122 @@ namespace BiaoPanClock
                 return;
             }
             PointF lp = MouseL(e);
+            if (view == "week" && pressedNote != null)
+            {
+                // 按住标签：移动超过 6px 进入拖动（拖到某天即可改期），否则松开算点击
+                float ddx = lp.X - pressedPt.X, ddy = lp.Y - pressedPt.Y;
+                if (!chipDragActive && (ddx * ddx + ddy * ddy) >= 36f) chipDragActive = true;
+                if (chipDragActive)
+                {
+                    chipDragPos = lp;
+                    dragDropRow = HitWeekRowIndex(lp);
+                    hoverBtn = "";
+                    hoverView = -1;
+                    hoverWeekNav = "";
+                    hoverFilter = -1;
+                    hoverWeekNote = -1;
+                    hoverWeekDay = -2;
+                    Cursor = Cursors.SizeAll;
+                    Invalidate();
+                    KickAnim();
+                    return;
+                }
+                Cursor = Cursors.Hand;
+                return;
+            }
             string nb = "";
             if (HitChrome(lp, "close")) nb = "close";
             else if (HitChrome(lp, "theme")) nb = "theme";
             else if (HitChrome(lp, "gear")) nb = "gear";
             else if (HitChrome(lp, "add")) nb = "add";
-            int nf = HitFilter(lp);
-            NV nv = nb == "" && nf < 0 ? HitNote(lp) : null;
+            int nview = nb == "" ? HitView(lp) : -1;
+            string wnav = "";
+            if (nb == "" && nview < 0 && view == "week")
+            {
+                if (WeekPrevRect().Contains(lp)) wnav = "prev";
+                else if (WeekNextRect().Contains(lp)) wnav = "next";
+                else if (weekOffset != 0 && WeekLabelRect().Contains(lp)) wnav = "reset";
+            }
+            int nf = nb == "" && nview < 0 && wnav == "" ? HitFilter(lp) : -1;
+
+            if (view == "week")
+            {
+                int hwNote = -1, hwPart = 0, hwDay = -2;
+                if (nb == "" && nview < 0 && wnav == "" && nf < 0)
+                {
+                    NV wnv = HitNote(lp);
+                    if (wnv != null) { hwNote = wnv.N.Id; hwPart = HitPart(wnv, lp); }
+                    else
+                    {
+                        WeekRow wr = HitWeekRow(lp);
+                        if (wr != null) hwDay = wr.DayIndex;
+                    }
+                }
+                bool changedW = (nb != hoverBtn) || (nview != hoverView) || (wnav != hoverWeekNav) || (nf != hoverFilter)
+                    || (hwNote != hoverNoteId) || (hwPart != hoverPart) || (hwDay != hoverWeekDay);
+                hoverBtn = nb;
+                hoverView = nview;
+                hoverWeekNav = wnav;
+                hoverFilter = nf;
+                hoverNoteId = hwNote;
+                hoverPart = hwPart;
+                hoverWeekNote = hwNote;
+                hoverWeekDay = hwDay;
+                if (nb != "" || nview >= 0 || wnav != "" || nf >= 0) Cursor = Cursors.Hand;
+                else if (hwNote >= 0)
+                {
+                    if (hwPart == 2 || hwPart == 3 || hwPart == 4 || hwPart == 5) Cursor = Cursors.Hand;
+                    else if (hwPart == 6 || hwPart == 7 || hwPart == 8 || hwPart == 9) Cursor = Cursors.IBeam;
+                    else Cursor = Cursors.Default;
+                }
+                else if (hwDay >= 0) Cursor = Cursors.Hand;
+                else if (InTitleBar(lp) && !S.LockNotesPosition) Cursor = Cursors.SizeAll;
+                else Cursor = Cursors.Default;
+                if (changedW) Invalidate();
+                KickAnim();
+                return;
+            }
+
+            NV nv = nb == "" && nview < 0 && nf < 0 ? HitNote(lp) : null;
             int part = nv != null ? HitPart(nv, lp) : 0;
             int nid = nv != null ? nv.N.Id : -1;
 
-            bool changed = (nb != hoverBtn) || (nf != hoverFilter) || (part != hoverPart) || (nid != hoverNoteId);
+            bool changed = (nb != hoverBtn) || (nview != hoverView) || (nf != hoverFilter) || (part != hoverPart) || (nid != hoverNoteId)
+                || hoverWeekNav != "" || hoverWeekNote != -1 || hoverWeekDay != -2;
             hoverBtn = nb;
+            hoverView = nview;
             hoverFilter = nf;
             hoverPart = part;
             hoverNoteId = nid;
+            hoverWeekNav = "";
+            hoverWeekNote = -1;
+            hoverWeekDay = -2;
 
-            if (nb != "" || nf >= 0 || part == 2 || part == 3 || part == 4 || part == 5) Cursor = Cursors.Hand;
-            else if (part == 6 || part == 7) Cursor = Cursors.IBeam;
-            else if (dragging) Cursor = Cursors.SizeAll;
+            if (nb != "" || nview >= 0 || nf >= 0 || part == 2 || part == 3 || part == 4 || part == 5) Cursor = Cursors.Hand;
+            else if (part == 6 || part == 7 || part == 8 || part == 9) Cursor = Cursors.IBeam;
+            else if (InTitleBar(lp) && !S.LockNotesPosition) Cursor = Cursors.SizeAll;
             else Cursor = Cursors.Default;
 
             if (changed) Invalidate();
+            KickAnim();
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (hoverBtn != "" || hoverFilter >= 0 || hoverPart != 0 || hoverNoteId != -1)
+            if (hoverBtn != "" || hoverFilter >= 0 || hoverPart != 0 || hoverNoteId != -1 || hoverView >= 0
+                || hoverWeekNav != "" || hoverWeekNote != -1 || hoverWeekDay != -2)
             {
                 hoverBtn = "";
                 hoverFilter = -1;
                 hoverPart = 0;
                 hoverNoteId = -1;
+                hoverView = -1;
+                hoverWeekNav = "";
+                hoverWeekNote = -1;
+                hoverWeekDay = -2;
                 Invalidate();
+                KickAnim();
             }
         }
 
@@ -1021,9 +1705,20 @@ namespace BiaoPanClock
             }
             PointF lp = MouseL(e);
 
-            if (HitChrome(lp, "close")) { Hide(); return; }
+            if (HitChrome(lp, "close"))
+            {
+                pressedBtn = "close";
+                KickAnim();
+                S.NotesX = Left;
+                S.NotesY = Top;
+                if (saveSettings != null) saveSettings();
+                Hide();
+                return;
+            }
             if (HitChrome(lp, "theme"))
             {
+                pressedBtn = "theme";
+                KickAnim();
                 dark = !dark;
                 S.NotesTheme = dark ? "dark" : "light";
                 if (saveSettings != null) saveSettings();
@@ -1032,34 +1727,74 @@ namespace BiaoPanClock
             }
             if (HitChrome(lp, "gear"))
             {
+                pressedBtn = "gear";
+                KickAnim();
                 if (openSettings != null) openSettings();
                 return;
             }
-            if (HitChrome(lp, "add")) { AddNote(); return; }
+            if (HitChrome(lp, "add")) { pressedBtn = "add"; KickAnim(); AddNote(); return; }
+
+            int vi = HitView(lp);
+            if (vi >= 0) { pressedBtn = "view" + vi; KickAnim(); SetView(ViewKeys[vi]); return; }
+
+            if (view == "week")
+            {
+                if (WeekPrevRect().Contains(lp)) { pressedBtn = "prev"; KickAnim(); weekOffset--; scrollY = 0f; Invalidate(); return; }
+                if (WeekNextRect().Contains(lp)) { pressedBtn = "next"; KickAnim(); weekOffset++; scrollY = 0f; Invalidate(); return; }
+                if (weekOffset != 0 && WeekLabelRect().Contains(lp)) { weekOffset = 0; scrollY = 0f; KickAnim(); Invalidate(); return; }
+            }
 
             int fi = HitFilter(lp);
             if (fi >= 0)
             {
+                pressedBtn = "flt" + fi;
+                KickAnim();
                 filter = FilterKeys[fi];
                 scrollY = 0;
                 Invalidate();
                 return;
             }
 
+            if (view == "week") EnsureWeekLayout();
             NV v = HitNote(lp);
             if (v != null)
             {
                 int part = HitPart(v, lp);
                 NoteItem n = v.N;
-                if (part == 2) { n.Done = !n.Done; NoteStore.Save(notes); Invalidate(); return; }
-                if (part == 3) { n.Color = (n.Color + 1) % 5; NoteStore.Save(notes); Invalidate(); return; }
-                if (part == 4) { notes.Remove(n); NoteStore.Save(notes); Invalidate(); return; }
-                if (part == 5) { n.Prio = n.Prio == 1 ? 0 : 1; NoteStore.Save(notes); Invalidate(); return; }
+                if (part == 2) { pressedCardNoteId = n.Id; pressedCardPart = 2; KickAnim(); n.Done = !n.Done; SaveNotes(); Invalidate(); return; }
+                if (part == 3) { pressedCardNoteId = n.Id; pressedCardPart = 3; KickAnim(); n.Color = (n.Color + 1) % 5; SaveNotes(); Invalidate(); return; }
+                if (part == 4) { pressedCardNoteId = n.Id; pressedCardPart = 4; pressedBtn = "del" + n.Id; KickAnim(); notes.Remove(n); SaveNotes(); Invalidate(); return; }
+                if (part == 5) { pressedCardNoteId = n.Id; pressedCardPart = 5; KickAnim(); n.Prio = n.Prio == 1 ? 0 : 1; SaveNotes(); Invalidate(); return; }
+                if (view == "week" && !(part >= 2 && part <= 5))
+                {
+                    // 按住卡片（除勾选/圆点/删除/优先级外任意位置）：可拖到别的日期方框改期
+                    pressedNote = n;
+                    pressedPt = lp;
+                    chipGrabX = lp.X - v.Rect.X;
+                    chipGrabY = lp.Y - v.Rect.Y;
+                    dragChipW = v.Rect.Width;
+                    dragChipH = v.Rect.Height;
+                    chipDragActive = false;
+                    dragDropRow = -1;
+                    Capture = true;
+                    KickAnim();
+                    return;
+                }
+            }
+            else if (view == "week")
+            {
+                WeekRow wr = HitWeekRow(lp);
+                if (wr != null)
+                {
+                    pressedBtn = "day" + wr.DayIndex;
+                    KickAnim();
+                    AddNoteForDay(wr.DayIndex == 7 ? "" : NoteDates.Key(wr.Date));
+                    return;
+                }
             }
 
-            // 标题栏拖动
-            RectangleF card = CardRect();
-            if (lp.Y >= card.Y && lp.Y < CardY + TitleH && lp.X >= card.X && lp.X <= card.Right)
+            // 标题栏拖动（锁定便签位置时禁止拖动）
+            if (!S.LockNotesPosition && InTitleBar(lp))
             {
                 dragging = true;
                 dragStart = new Point(Cursor.Position.X - Location.X, Cursor.Position.Y - Location.Y);
@@ -1070,6 +1805,13 @@ namespace BiaoPanClock
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (pressedBtn != "" || pressedCardNoteId >= 0)
+            {
+                pressedBtn = "";
+                pressedCardNoteId = -1;
+                pressedCardPart = 0;
+                KickAnim();
+            }
             if (dragging)
             {
                 dragging = false;
@@ -1077,6 +1819,30 @@ namespace BiaoPanClock
                 S.NotesX = Left;
                 S.NotesY = Top;
                 if (saveSettings != null) saveSettings();
+            }
+            if (pressedNote != null)
+            {
+                NoteItem n = pressedNote;
+                bool wasDrag = chipDragActive;
+                int dropIdx = dragDropRow;
+                string oldDue = n.Due ?? "";
+                ResetChipPress();
+                Capture = false;
+                if (wasDrag)
+                {
+                    if (dropIdx >= 0 && dropIdx < weekRows.Count)
+                    {
+                        WeekRow target = weekRows[dropIdx];
+                        string newDue = target.DayIndex == 7 ? "" : NoteDates.Key(target.Date);
+                        if (newDue != oldDue)
+                        {
+                            n.Due = newDue;
+                            SaveNotes();
+                        }
+                    }
+                }
+                Invalidate();
+                KickAnim();
             }
         }
 
@@ -1089,15 +1855,17 @@ namespace BiaoPanClock
             NV v = HitNote(lp);
             if (v == null) return;
             int part = HitPart(v, lp);
-            if (part == 6) StartEdit(v, false);
-            else if (part == 7) StartEdit(v, true);
+            if (part == 6) StartEdit(v, 0);
+            else if (part == 7) StartEdit(v, 1);
+            else if (part == 8) StartEdit(v, 2);
+            else if (part == 9) StartEdit(v, 3);
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
             if (editBox != null) CommitEdit(false);
-            EnsureLayout();
+            if (view == "week") EnsureWeekLayout(); else EnsureLayout();
             RectangleF grid = GridRect();
             PointF lp = MouseL(e);
             if (!new RectangleF(0, CardY, CardX + CardW, CardY + CardH).Contains(lp)) return;
@@ -1114,13 +1882,24 @@ namespace BiaoPanClock
             base.OnKeyDown(e);
             if (e.KeyCode == Keys.Escape)
             {
-                if (editBox != null) CancelEdit();
+                if (pressedNote != null)
+                {
+                    ResetChipPress();
+                    Capture = false;
+                    Invalidate();
+                }
+                else if (editBox != null) CancelEdit();
                 else Hide();
             }
         }
 
         // ---------- 便签操作 ----------
         private void AddNote()
+        {
+            AddNoteForDay(NoteDates.Key(DateTime.Today));
+        }
+
+        private void AddNoteForDay(string due)
         {
             if (editBox != null) CommitEdit(false);
             NoteItem n = new NoteItem();
@@ -1129,43 +1908,104 @@ namespace BiaoPanClock
             n.Text = "写点什么…";
             n.Desc = "";
             n.Time = DateTime.Now.ToString("HH:mm");
+            n.Due = due ?? "";
             n.Prio = 0;
             n.Done = false;
             n.Color = notes.Count % 5;
             notes.Insert(0, n);
             filter = "all";
             scrollY = 0;
-            NoteStore.Save(notes);
-            EnsureLayout();
+            DateTime dueDate;
+            if (view == "week" && NoteDates.TryParse(n.Due, out dueDate))
+            {
+                // 切到新便签所在的那一周
+                DateTime ws = NoteDates.WeekStart(DateTime.Today);
+                DateTime tws = NoteDates.WeekStart(dueDate);
+                weekOffset = (int)Math.Round((tws - ws).TotalDays / 7.0);
+            }
+            SaveNotes();
+            if (view == "week") EnsureWeekLayout(); else EnsureLayout();
             foreach (NV v in visuals)
             {
-                if (v.N.Id == n.Id) { StartEdit(v, false); break; }
+                if (v.N.Id == n.Id) { StartEdit(v, 0); break; }
             }
             Invalidate();
         }
 
+        private static bool IsValidTime(string s)
+        {
+            if (s == null || s.Length != 5 || s[2] != ':') return false;
+            int h, m;
+            if (!int.TryParse(s.Substring(0, 2), out h)) return false;
+            if (!int.TryParse(s.Substring(3, 2), out m)) return false;
+            return h >= 0 && h <= 23 && m >= 0 && m <= 59;
+        }
+
+        // 截止日输入：支持 今天/明天/后天/昨天、周一..周日、MM-dd、M/d、yyyy-MM-dd；空 = 未安排
+        private static string ParseDueInput(string s)
+        {
+            if (s == null) return null;
+            s = s.Trim().Replace("星期", "周");
+            if (s.Length == 0) return "";
+            DateTime today = DateTime.Today;
+            if (s == "今天" || s == "今日" || s.Equals("today", StringComparison.OrdinalIgnoreCase)) return NoteDates.Key(today);
+            if (s == "明天" || s.Equals("tomorrow", StringComparison.OrdinalIgnoreCase)) return NoteDates.Key(today.AddDays(1));
+            if (s == "后天") return NoteDates.Key(today.AddDays(2));
+            if (s == "昨天") return NoteDates.Key(today.AddDays(-1));
+            string[] wkNames = { "周日", "周天", "周一", "周二", "周三", "周四", "周五", "周六" };
+            int[] wkIdx = { 0, 0, 1, 2, 3, 4, 5, 6 };
+            for (int i = 0; i < wkNames.Length; i++)
+            {
+                if (s == wkNames[i])
+                {
+                    DateTime ws = NoteDates.WeekStart(today);
+                    int offsetInWeek = wkIdx[i] == 0 ? 6 : wkIdx[i] - 1; // Mon=0..Sun=6
+                    DateTime target = ws.AddDays(offsetInWeek);
+                    if (target < today) target = target.AddDays(7); // 取最近的下一个周X
+                    return NoteDates.Key(target);
+                }
+            }
+            string[] fmts = { "yyyy-M-d", "yyyy/M/d", "yyyy.M.d", "yyyyMMdd", "M-d", "M/d", "M.d" };
+            DateTime dt;
+            foreach (string f in fmts)
+            {
+                if (DateTime.TryParseExact(s, f, CultureInfo.InvariantCulture, DateTimeStyles.None, out dt))
+                {
+                    if (f.StartsWith("yyyy")) return NoteDates.Key(dt);
+                    try { return NoteDates.Key(new DateTime(today.Year, dt.Month, dt.Day)); }
+                    catch { return null; }
+                }
+            }
+            return null;
+        }
+
         // ---------- 行内编辑 ----------
-        private void StartEdit(NV v, bool desc)
+        private void StartEdit(NV v, int kind)
         {
             if (editBox != null) CommitEdit(false);
             NoteItem n = v.N;
             editNoteId = n.Id;
-            editIsDesc = desc;
+            editKind = kind;
+            bool isDesc = kind == 1;
+            bool isTime = kind == 2;
+            bool isDue = kind == 3;
             Pal p = BuildPal();
             TextBox tb = new TextBox();
             tb.BorderStyle = BorderStyle.None;
             tb.Multiline = true;
             tb.WordWrap = true;
-            tb.AcceptsReturn = desc;
+            tb.AcceptsReturn = isDesc;
             tb.ScrollBars = ScrollBars.None;
             tb.BackColor = p.NoteColors[n.Color];
             tb.ForeColor = p.NoteInk;
-            tb.Font = desc ? GetFont("Microsoft YaHei UI", 11f, FontStyle.Regular) : GetFont("Microsoft YaHei UI", 13.5f, FontStyle.Bold);
-            tb.Text = desc ? (n.Desc ?? "") : (n.Text ?? "");
-            RectangleF lr = desc ? v.DescR : v.TextR;
+            tb.Font = (isTime || isDue) ? GetFont("Microsoft YaHei UI", 10f, FontStyle.Regular)
+                    : isDesc ? GetFont("Microsoft YaHei UI", 11f, FontStyle.Regular)
+                    : GetFont("Microsoft YaHei UI", 13.5f, FontStyle.Bold);
+            tb.Text = isDue ? (n.Due ?? "") : isTime ? (n.Time ?? "") : isDesc ? (n.Desc ?? "") : (n.Text ?? "");
+            RectangleF lr = isDue ? v.DueR : (isTime ? v.TimeR : (isDesc ? v.DescR : v.TextR));
             float lx = lr.X - 4f, ly = lr.Y - 3f;
             float lw = lr.Width + 4f;
-            float lh = desc ? 24f : Math.Max(28f, lr.Height + 2f);
+            float lh = (isTime || isDue) ? 22f : isDesc ? 24f : Math.Max(28f, lr.Height + 2f);
             tb.SetBounds((int)Math.Round(lx * K), (int)Math.Round(ly * K),
                          (int)Math.Round(lw * K), (int)Math.Round(lh * K));
             tb.KeyDown += EditKeyDown;
@@ -1186,7 +2026,7 @@ namespace BiaoPanClock
                 e.SuppressKeyPress = true;
                 CancelEdit();
             }
-            else if (e.KeyCode == Keys.Enter && !editIsDesc)
+            else if (e.KeyCode == Keys.Enter && editKind != 1)
             {
                 e.Handled = true;
                 e.SuppressKeyPress = true;
@@ -1203,11 +2043,31 @@ namespace BiaoPanClock
             if (!cancel && n != null)
             {
                 string val = tb.Text.Trim();
-                if (editIsDesc) n.Desc = val;
-                else n.Text = val.Length == 0 ? "未命名" : val;
-                NoteStore.Save(notes);
+                if (editKind == 2)
+                {
+                    if (IsValidTime(val)) n.Time = val;
+                }
+                else if (editKind == 3)
+                {
+                    if (val.Length == 0) n.Due = "";
+                    else
+                    {
+                        string dk = ParseDueInput(val);
+                        if (dk != null) n.Due = dk;
+                    }
+                }
+                else if (editKind == 1)
+                {
+                    n.Desc = val;
+                }
+                else
+                {
+                    n.Text = val.Length == 0 ? "未命名" : val;
+                }
+                SaveNotes();
             }
             editNoteId = -1;
+            editKind = 0;
             try { Controls.Remove(tb); } catch { }
             tb.Dispose();
             Invalidate();
