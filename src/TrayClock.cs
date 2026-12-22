@@ -29,7 +29,7 @@ namespace BiaoPanClock
     {
         private const string MutexName = "BiaoPanClock_SingleInstance_v1";
 
-        public const string AppVersion = "1.3.0";
+        public const string AppVersion = "1.4.0";
         public const string RepoOwner = "START-LONG";
         public const string RepoName = "-";
         public const string RepoUrl = "https://github.com/START-LONG/-";
@@ -198,25 +198,185 @@ namespace BiaoPanClock
     }
 
     // ------------------------------------------------------------
+    //  轻量动画：数值缓动表（悬停/按下进度 0..1）+ 矩形等比缩放
+    // ------------------------------------------------------------
+    public class AnimMap
+    {
+        private readonly Dictionary<string, float> map = new Dictionary<string, float>();
+
+        public float Get(string key)
+        {
+            float v;
+            return map.TryGetValue(key, out v) ? v : 0f;
+        }
+
+        // 返回 true 表示数值仍在变化（需要继续刷新）
+        public bool Step(string key, float target, float speed)
+        {
+            float cur = Get(key);
+            float nx = cur + (target - cur) * speed;
+            if (Math.Abs(target - nx) < 0.02f) nx = target;
+            if (nx == cur) return false;
+            map[key] = nx;
+            return true;
+        }
+
+        public void Touch(string key)
+        {
+            if (!map.ContainsKey(key)) map[key] = 0f;
+        }
+
+        public List<string> Keys
+        {
+            get { return new List<string>(map.Keys); }
+        }
+
+        public void Remove(string key) { map.Remove(key); }
+
+        public static RectangleF Scale(RectangleF r, float s)
+        {
+            if (Math.Abs(s - 1f) < 0.001f) return r;
+            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
+            float w = r.Width * s, h = r.Height * s;
+            return new RectangleF(cx - w / 2f, cy - h / 2f, w, h);
+        }
+    }
+
+    // ------------------------------------------------------------
+    //  带悬停 / 按压缩放动画的自绘按钮（替代系统 Button，全应用统一）
+    // ------------------------------------------------------------
+    public class AnimButton : Button
+    {
+        private readonly AnimMap am = new AnimMap();
+        private readonly Timer timer;
+        private bool hover;
+        private bool down;
+
+        public int Radius = 9;
+        public Color BorderColor = Color.Empty;
+        public Color HoverBorderColor = Color.Empty;
+        public bool LeftAlign = false;
+        public int TextInset = 0;
+
+        public AnimButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            BackColor = Gui.Paper;
+            ForeColor = Gui.TextPrimary;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            Cursor = Cursors.Hand;
+            timer = new Timer();
+            timer.Interval = 15;
+            timer.Tick += delegate
+            {
+                bool h = am.Step("h", (hover && Enabled) ? 1f : 0f, 0.28f);
+                bool d = am.Step("p", (down && Enabled) ? 1f : 0f, 0.42f);
+                if (h || d) Invalidate();
+                else timer.Stop();
+            };
+        }
+
+        private void Kick()
+        {
+            if (timer != null && !timer.Enabled) timer.Start();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Kick(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = false; down = false; Kick(); }
+        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) { down = true; Kick(); } }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); down = false; Kick(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Kick(); }
+        protected override void OnBackColorChanged(EventArgs e) { base.OnBackColorChanged(e); Invalidate(); }
+        protected override void OnForeColorChanged(EventArgs e) { base.OnForeColorChanged(e); Invalidate(); }
+        protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); Invalidate(); }
+
+        private Color CanvasColor()
+        {
+            Control p = Parent;
+            int guard = 0;
+            while (p != null && guard++ < 8)
+            {
+                if (p is Card) return Gui.Paper;
+                Color c = p.BackColor;
+                if (c.A == 255) return c;
+                p = p.Parent;
+            }
+            return Gui.Paper;
+        }
+
+        private static Color Darken(Color c, float f)
+        {
+            return Color.FromArgb(c.A, (int)(c.R * (1f - f)), (int)(c.G * (1f - f)), (int)(c.B * (1f - f)));
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(CanvasColor());
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            float h = am.Get("h");
+            float pr = am.Get("p");
+            Color baseCol = BackColor;
+            if (!Enabled) baseCol = U.Mix(baseCol, Color.FromArgb(230, 226, 220), 0.6f);
+            Color fill = U.Mix(U.Mix(baseCol, Darken(baseCol, 0.08f), h), Darken(baseCol, 0.17f), pr);
+            float k = Math.Max(1f, Program.UiScale);
+            RectangleF rect = AnimMap.Scale(new RectangleF(1.5f, 1.5f, Width - 3f, Height - 3f), 1f + 0.018f * h - 0.075f * pr);
+            using (GraphicsPath path = U.Rounded(rect, Radius * k))
+            using (SolidBrush b = new SolidBrush(fill))
+                g.FillPath(b, path);
+            if (!BorderColor.IsEmpty || !HoverBorderColor.IsEmpty)
+            {
+                Color bc = BorderColor.IsEmpty ? Color.FromArgb(214, 206, 196) : BorderColor;
+                Color hc = HoverBorderColor.IsEmpty ? bc : HoverBorderColor;
+                using (GraphicsPath path = U.Rounded(rect, Radius * k))
+                using (Pen pen = new Pen(U.Mix(bc, hc, Math.Max(h, pr)), Math.Max(1f, 1f * k)))
+                    g.DrawPath(pen, path);
+            }
+            Color tc = Enabled ? ForeColor : Color.FromArgb(150, 144, 136);
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
+                sf.Trimming = StringTrimming.EllipsisCharacter;
+                if (LeftAlign)
+                {
+                    sf.Alignment = StringAlignment.Near;
+                    sf.LineAlignment = StringAlignment.Center;
+                }
+                else
+                {
+                    sf.Alignment = StringAlignment.Center;
+                    sf.LineAlignment = StringAlignment.Center;
+                }
+                RectangleF tr = new RectangleF(rect.X + (LeftAlign ? TextInset * k : 4f * k), rect.Y, rect.Width - (LeftAlign ? TextInset * k : 8f * k), rect.Height);
+                using (SolidBrush b = new SolidBrush(tc))
+                    g.DrawString(Text, Font, b, tr, sf);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------
     //  界面配色与控件助手
     // ------------------------------------------------------------
     public static class Gui
     {
-        public static readonly Color Accent = Color.FromArgb(47, 111, 237);
-        public static readonly Color AccentDark = Color.FromArgb(36, 86, 196);
-        public static readonly Color AccentLight = Color.FromArgb(237, 242, 255);
-        public static readonly Color TextPrimary = Color.FromArgb(17, 24, 39);
-        public static readonly Color TextSecondary = Color.FromArgb(107, 114, 128);
-        public static readonly Color Border = Color.FromArgb(226, 229, 235);
-        public static readonly Color PageBg = Color.FromArgb(245, 246, 250);
-        public static readonly Color Danger = Color.FromArgb(208, 2, 27);
+        public static readonly Color Accent = Color.FromArgb(201, 104, 74);
+        public static readonly Color AccentDark = Color.FromArgb(184, 91, 62);
+        public static readonly Color AccentLight = Color.FromArgb(245, 231, 224);
+        public static readonly Color TextPrimary = Color.FromArgb(36, 33, 30);
+        public static readonly Color TextSecondary = Color.FromArgb(110, 104, 97);
+        public static readonly Color Border = Color.FromArgb(226, 220, 211);
+        public static readonly Color PageBg = Color.FromArgb(237, 232, 225);
+        public static readonly Color Paper = Color.FromArgb(251, 250, 247);
+        public static readonly Color Danger = Color.FromArgb(192, 80, 63);
 
         public static Button FlatButton(string text, Color back, Color fore)
         {
-            Button b = new Button();
+            AnimButton b = new AnimButton();
             b.Text = text;
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderSize = 0;
             b.BackColor = back;
             b.ForeColor = fore;
             b.Font = new Font("Microsoft YaHei UI", 9f);
@@ -227,24 +387,18 @@ namespace BiaoPanClock
 
         public static Button PrimaryButton(string text)
         {
-            Button b = FlatButton(text, Accent, Color.White);
-            b.MouseEnter += delegate { b.BackColor = AccentDark; };
-            b.MouseLeave += delegate { b.BackColor = Accent; };
-            return b;
+            return FlatButton(text, Accent, Color.White);
         }
 
         public static Button SecondaryButton(string text)
         {
-            Button b = FlatButton(text, Color.FromArgb(243, 244, 246), Color.FromArgb(55, 65, 81));
-            b.MouseEnter += delegate { b.BackColor = Color.FromArgb(229, 231, 235); };
-            b.MouseLeave += delegate { b.BackColor = Color.FromArgb(243, 244, 246); };
-            return b;
+            return FlatButton(text, Color.FromArgb(240, 234, 226), Color.FromArgb(74, 68, 62));
         }
 
         public static void StyleTextBox(TextBox tb)
         {
             tb.BorderStyle = BorderStyle.FixedSingle;
-            tb.BackColor = Color.White;
+            tb.BackColor = Gui.Paper;
             tb.ForeColor = TextPrimary;
         }
 
@@ -399,9 +553,41 @@ namespace BiaoPanClock
         }
     }
 
-    // 圆角卡片容器
-    public class Card : Panel
+    // ------------------------------------------------------------
+    //  托盘菜单 · 晨间纸感配色
+    // ------------------------------------------------------------
+    public class MorningMenuColors : ProfessionalColorTable
     {
+        private readonly Color paper = Color.FromArgb(251, 250, 247);
+        private readonly Color line = Color.FromArgb(226, 220, 211);
+        private readonly Color soft = Color.FromArgb(245, 231, 224);
+        private readonly Color press = Color.FromArgb(238, 226, 217);
+
+        public override Color ToolStripDropDownBackground { get { return paper; } }
+        public override Color ImageMarginGradientBegin { get { return paper; } }
+        public override Color ImageMarginGradientMiddle { get { return paper; } }
+        public override Color ImageMarginGradientEnd { get { return paper; } }
+        public override Color MenuBorder { get { return line; } }
+        public override Color MenuItemBorder { get { return soft; } }
+        public override Color MenuItemSelected { get { return soft; } }
+        public override Color MenuItemSelectedGradientBegin { get { return soft; } }
+        public override Color MenuItemSelectedGradientEnd { get { return soft; } }
+        public override Color MenuItemPressedGradientBegin { get { return press; } }
+        public override Color MenuItemPressedGradientEnd { get { return press; } }
+        public override Color SeparatorDark { get { return line; } }
+        public override Color SeparatorLight { get { return paper; } }
+        public override Color CheckBackground { get { return soft; } }
+        public override Color CheckSelectedBackground { get { return soft; } }
+        public override Color CheckPressedBackground { get { return soft; } }
+    }
+
+    public class MorningMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public MorningMenuRenderer() : base(new MorningMenuColors()) { RoundedEdges = false; }
+    }
+
+    // 圆角卡片容器
+    public class Card : Panel    {
         public string Title = "";
 
         public Card()
@@ -417,10 +603,10 @@ namespace BiaoPanClock
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float s = Program.UiScale;
             RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            using (GraphicsPath path = U.Rounded(r, 12f * s))
+            using (GraphicsPath path = U.Rounded(r, 14f * s))
             {
-                using (SolidBrush b = new SolidBrush(Color.White)) g.FillPath(b, path);
-                using (Pen p = new Pen(Color.FromArgb(16, 17, 24, 39), 1f)) g.DrawPath(p, path);
+                using (SolidBrush b = new SolidBrush(Gui.Paper)) g.FillPath(b, path);
+                using (Pen p = new Pen(Color.FromArgb(24, 38, 33, 28), 1f)) g.DrawPath(p, path);
             }
             if (!string.IsNullOrEmpty(Title))
             {
@@ -438,22 +624,23 @@ namespace BiaoPanClock
     // ------------------------------------------------------------
     public class Settings
     {
-        public string DialBg = "#FFFFFF";
-        public string TickColor = "#111111";
-        public string NumberColor = "#111111";
-        public string HandColor = "#111111";
-        public string SecondColor = "#D0021B";
-        public string HubColor = "#111111";
-        public string HubInnerColor = "#FFFFFF";
+        public string DialBg = "#FBFAF7";
+        public string TickColor = "#6E6861";
+        public string NumberColor = "#24211E";
+        public string HandColor = "#24211E";
+        public string SecondColor = "#C9684A";
+        public string HubColor = "#24211E";
+        public string HubInnerColor = "#FBFAF7";
 
         public string[] Labels = { "12", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11" };
-        public string FontFamily = "Segoe UI";
+        public string FontFamily = "Segoe UI Light";
         public int NumberScale = 100;
         public bool ShowNumbers = true;
         public bool ShowSecond = true;
         public bool Smooth = true;
         public bool HandShadow = true;
         public bool AlwaysOnTop = false;
+        public bool PinToDesktop = true; // 表盘与桌面便签条固定在桌面层，不遮挡其他窗口
         public bool ShowDate = false;
         public bool LockPosition = false;
         public string DialImage = "";
@@ -466,9 +653,15 @@ namespace BiaoPanClock
         public string LastNotifiedVersion = "";
 
         public bool ShowNotesOnStart = false;
+        public bool ShowNotesBar = true;
+        public bool NoteRemindEnabled = true;
+        public bool LockNotesPosition = false;
         public string NotesTheme = "light";
+        public string NotesView = "week";   // "week" 周历 / "cards" 卡片
         public int NotesX = int.MinValue;
         public int NotesY = int.MinValue;
+        public int NotesBarX = int.MinValue;
+        public int NotesBarY = int.MinValue;
 
         public int WinX = int.MinValue;
         public int WinY = int.MinValue;
@@ -478,7 +671,7 @@ namespace BiaoPanClock
         public bool ReminderEnabled = false;
         public int ReminderHour = 18;
         public int ReminderMinute = 0;
-        public int ReminderAdvance = 5;
+        public int ReminderAdvance = 0;
         public string ReminderText = "下班时间到了，记得早点休息～";
         public bool ReminderPopup = true;
 
@@ -507,6 +700,8 @@ namespace BiaoPanClock
         public static Settings Load()
         {
             Settings s = new Settings();
+            bool design2 = false;
+            bool hasPinKey = false;
             try
             {
                 if (File.Exists(ConfigPath))
@@ -521,6 +716,7 @@ namespace BiaoPanClock
                         string v = line.Substring(eq + 1).Trim();
                         switch (k)
                         {
+                            case "design": if (v == "2") design2 = true; break;
                             case "dialbg": s.DialBg = v; break;
                             case "tickcolor": s.TickColor = v; break;
                             case "numbercolor": s.NumberColor = v; break;
@@ -535,6 +731,7 @@ namespace BiaoPanClock
                             case "smooth": s.Smooth = v == "1"; break;
                             case "handshadow": s.HandShadow = v == "1"; break;
                             case "alwaysontop": s.AlwaysOnTop = v == "1"; break;
+                            case "pintodesktop": s.PinToDesktop = v == "1"; hasPinKey = true; break;
                             case "showdate": s.ShowDate = v == "1"; break;
                             case "lockposition": s.LockPosition = v == "1"; break;
                             case "dialimage": s.DialImage = v; break;
@@ -545,9 +742,15 @@ namespace BiaoPanClock
                             case "lastupdatecheck": s.LastUpdateCheck = v; break;
                             case "lastnotifiedversion": s.LastNotifiedVersion = v; break;
                             case "shownotesonstart": s.ShowNotesOnStart = v == "1"; break;
+                            case "shownotesbar": s.ShowNotesBar = v == "1"; break;
+                            case "noteremindenabled": s.NoteRemindEnabled = v == "1"; break;
+                            case "locknotesposition": s.LockNotesPosition = v == "1"; break;
                             case "notestheme": s.NotesTheme = v; break;
+                            case "notesview": s.NotesView = v == "cards" ? "cards" : "week"; break;
                             case "notesx": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.NotesX); break;
                             case "notesy": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.NotesY); break;
+                            case "notesbarx": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.NotesBarX); break;
+                            case "notesbary": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.NotesBarY); break;
                             case "winx": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.WinX); break;
                             case "winy": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.WinY); break;
                             case "winw": int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out s.WinW); break;
@@ -574,6 +777,33 @@ namespace BiaoPanClock
                 }
             }
             catch { }
+            // 1.4.0「晨间」设计迁移：旧版未改动过的默认外观换成晨间预设；隐藏的“提前提醒”关闭
+            if (!design2)
+            {
+                bool oldDefaultLook =
+                    string.Equals(s.DialBg, "#FFFFFF", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(s.TickColor, "#2F6FED", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(s.NumberColor, "#1B3A6B", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(s.HandColor, "#1B3A6B", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(s.SecondColor, "#FF5A5F", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(s.FontFamily, "Segoe UI", StringComparison.OrdinalIgnoreCase);
+                if (oldDefaultLook)
+                {
+                    s.DialBg = "#FBFAF7"; s.TickColor = "#6E6861"; s.NumberColor = "#24211E";
+                    s.HandColor = "#24211E"; s.SecondColor = "#C9684A"; s.HubColor = "#24211E"; s.HubInnerColor = "#FBFAF7";
+                    s.FontFamily = "Segoe UI Light"; s.NumberScale = 100;
+                    s.ShowNumbers = true; s.Smooth = true; s.HandShadow = true;
+                    s.DateScale = 100; s.DateFontFamily = ""; s.DateColor = "";
+                    s.Labels = new string[] { "12", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11" };
+                }
+                s.ReminderAdvance = 0;
+            }
+            if (!File.Exists(ConfigPath) || !hasPinKey)
+            {
+                // 旧版本没有“固定到桌面”选项：升级后默认开启（以前“窗口置顶”的旧值不再生效）
+                s.PinToDesktop = true;
+                s.AlwaysOnTop = false;
+            }
             return s;
         }
 
@@ -584,6 +814,7 @@ namespace BiaoPanClock
                 Directory.CreateDirectory(ConfigDir);
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("# 表盘时钟设置（自动生成）");
+                sb.AppendLine("design=2");
                 sb.AppendLine("dialBg=" + DialBg);
                 sb.AppendLine("tickColor=" + TickColor);
                 sb.AppendLine("numberColor=" + NumberColor);
@@ -599,6 +830,7 @@ namespace BiaoPanClock
                 sb.AppendLine("smooth=" + (Smooth ? "1" : "0"));
                 sb.AppendLine("handShadow=" + (HandShadow ? "1" : "0"));
                 sb.AppendLine("alwaysOnTop=" + (AlwaysOnTop ? "1" : "0"));
+                sb.AppendLine("pinToDesktop=" + (PinToDesktop ? "1" : "0"));
                 sb.AppendLine("showDate=" + (ShowDate ? "1" : "0"));
                 sb.AppendLine("lockPosition=" + (LockPosition ? "1" : "0"));
                 sb.AppendLine("dialImage=" + DialImage);
@@ -609,9 +841,15 @@ namespace BiaoPanClock
                 sb.AppendLine("lastUpdateCheck=" + LastUpdateCheck);
                 sb.AppendLine("lastNotifiedVersion=" + LastNotifiedVersion);
                 sb.AppendLine("showNotesOnStart=" + (ShowNotesOnStart ? "1" : "0"));
+                sb.AppendLine("showNotesBar=" + (ShowNotesBar ? "1" : "0"));
+                sb.AppendLine("noteRemindEnabled=" + (NoteRemindEnabled ? "1" : "0"));
+                sb.AppendLine("lockNotesPosition=" + (LockNotesPosition ? "1" : "0"));
                 sb.AppendLine("notesTheme=" + NotesTheme);
+                sb.AppendLine("notesView=" + NotesView);
                 sb.AppendLine("notesX=" + NotesX.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("notesY=" + NotesY.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("notesBarX=" + NotesBarX.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("notesBarY=" + NotesBarY.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("winX=" + WinX.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("winY=" + WinY.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("winW=" + WinW.ToString(CultureInfo.InvariantCulture));
@@ -665,6 +903,53 @@ namespace BiaoPanClock
     }
 
     // ------------------------------------------------------------
+    //  固定到桌面：把窗口压到桌面层（普通窗口之下），不抢焦点、不进任务栏 / Alt+Tab
+    // ------------------------------------------------------------
+    public static class DesktopPin
+    {
+        public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const int WS_EX_NOACTIVATE = 0x08000000;
+
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPOS
+        {
+            public IntPtr hwnd;
+            public IntPtr hwndInsertAfter;
+            public int x, y, cx, cy;
+            public uint flags;
+        }
+
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+            int X, int Y, int cx, int cy, uint uFlags);
+
+        public static void SendToBottom(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try { SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+            catch { }
+        }
+
+        // 在 WndProc 中调用：固定到桌面时，把任何改变 z-order 的请求都改写为放到最底层
+        public static void ForceBottom(ref Message m)
+        {
+            if (m.Msg != 0x0046 || m.LParam == IntPtr.Zero) return; // WM_WINDOWPOSCHANGING
+            try
+            {
+                WINDOWPOS wp = (WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(WINDOWPOS));
+                if ((wp.flags & 0x0004) != 0) return; // SWP_NOZORDER，无需改动
+                wp.hwndInsertAfter = HWND_BOTTOM;
+                Marshal.StructureToPtr(wp, m.LParam, false);
+            }
+            catch { }
+        }
+    }
+
+    // ------------------------------------------------------------
     //  表盘窗口（逐像素透明 / 分层窗口）
     // ------------------------------------------------------------
     public class ClockForm : Form
@@ -678,7 +963,6 @@ namespace BiaoPanClock
         private readonly Timer boundsTimer;
 
         private Bitmap layerBmp;
-        private int debugFrames;
         private Image dialPhoto;
         private string dialPhotoPath;
         private Bitmap dialPhotoCache;
@@ -689,10 +973,16 @@ namespace BiaoPanClock
         private bool hoverGear;
         private bool hoverClose;
         private bool hoverNotes;
+        private string pressedChrome = "";
+        private readonly AnimMap am = new AnimMap();
         private Rectangle gearRect;
         private Rectangle closeRect;
         private Rectangle notesRect;
-        private const int ChromeSize = 34;
+        private Rectangle pillRect;
+        private const int BtnSize = 32;
+        private const int PillPad = 4;
+        private const int BtnGap = 2;
+        private const int PillMargin = 12;
 
         private static readonly Dictionary<string, Font> fontCache = new Dictionary<string, Font>();
         private static readonly string[] LatinOnly = { "Segoe UI", "Arial", "Georgia", "Consolas", "Bahnschrift" };
@@ -736,14 +1026,14 @@ namespace BiaoPanClock
 
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
                      ControlStyles.OptimizedDoubleBuffer, true);
             Text = "表盘时钟";
             if (Program.AppIcon != null) Icon = Program.AppIcon;
-            BackColor = Color.White;
-            TopMost = S.AlwaysOnTop;
+            BackColor = Gui.Paper;
             MinimumSize = new Size(200, 200);
 
             ApplyBounds();
@@ -768,9 +1058,20 @@ namespace BiaoPanClock
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ExStyle |= WS_EX_LAYERED;
+                cp.ExStyle |= WS_EX_LAYERED | DesktopPin.WS_EX_TOOLWINDOW | DesktopPin.WS_EX_NOACTIVATE;
                 return cp;
             }
+        }
+
+        public void ApplyDesktopPin()
+        {
+            if (S.PinToDesktop && IsHandleCreated) DesktopPin.SendToBottom(Handle);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (S.PinToDesktop) DesktopPin.ForceBottom(ref m);
+            base.WndProc(ref m);
         }
 
         public void ApplyBounds()
@@ -831,25 +1132,36 @@ namespace BiaoPanClock
 
         private void UpdateChromeRects()
         {
-            int cs = (int)(ChromeSize * Program.UiScale);
-            int margin = (int)(10 * Program.UiScale);
-            int gap = (int)(6 * Program.UiScale);
-            closeRect = new Rectangle(ClientSize.Width - margin - cs, margin, cs, cs);
-            gearRect = new Rectangle(closeRect.Left - gap - cs, margin, cs, cs);
-            notesRect = new Rectangle(gearRect.Left - gap - cs, margin, cs, cs);
+            float k = Program.UiScale;
+            int bs = (int)Math.Round(BtnSize * k);
+            int gap = (int)Math.Round(BtnGap * k);
+            int pad = (int)Math.Round(PillPad * k);
+            int margin = (int)Math.Round(PillMargin * k);
+            int pw = pad * 2 + bs * 3 + gap * 2;
+            int ph = pad * 2 + bs;
+            pillRect = new Rectangle(ClientSize.Width - margin - pw, margin, pw, ph);
+            int x = pillRect.X + pad, y = pillRect.Y + pad;
+            notesRect = new Rectangle(x, y, bs, bs);
+            gearRect = new Rectangle(x + bs + gap, y, bs, bs);
+            closeRect = new Rectangle(x + (bs + gap) * 2, y, bs, bs);
         }
 
         // ---------- 事件 ----------
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            ApplyDesktopPin();
             RenderLayered();
         }
 
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
-            if (Visible) RenderLayered();
+            if (Visible)
+            {
+                ApplyDesktopPin();
+                RenderLayered();
+            }
         }
 
         protected override void OnResize(EventArgs e)
@@ -857,6 +1169,17 @@ namespace BiaoPanClock
             base.OnResize(e);
             UpdateChromeRects();
             if (boundsTimer != null) { boundsTimer.Stop(); boundsTimer.Start(); }
+            // 固定到桌面时：Win+D / 显示桌面 把窗口最小化后自动回到桌面层
+            if (S.PinToDesktop && WindowState == FormWindowState.Minimized && IsHandleCreated)
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (IsDisposed || !IsHandleCreated) return;
+                    if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                    ApplyDesktopPin();
+                    RenderLayered();
+                });
+            }
         }
 
         protected override void OnMove(EventArgs e)
@@ -878,6 +1201,7 @@ namespace BiaoPanClock
             hoverGear = false;
             hoverClose = false;
             hoverNotes = false;
+            pressedChrome = "";
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -915,7 +1239,9 @@ namespace BiaoPanClock
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            if (gearRect.Contains(e.Location) || closeRect.Contains(e.Location) || notesRect.Contains(e.Location)) return;
+            if (gearRect.Contains(e.Location)) { pressedChrome = "gear"; RenderLayered(); return; }
+            if (closeRect.Contains(e.Location)) { pressedChrome = "close"; RenderLayered(); return; }
+            if (notesRect.Contains(e.Location)) { pressedChrome = "notes"; RenderLayered(); return; }
             if (S.LockPosition) return;
             dragging = true;
             dragStartScreen = new Point(Cursor.Position.X - Location.X, Cursor.Position.Y - Location.Y);
@@ -925,6 +1251,11 @@ namespace BiaoPanClock
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (pressedChrome != "")
+            {
+                pressedChrome = "";
+                RenderLayered();
+            }
             if (dragging)
             {
                 dragging = false;
@@ -1006,20 +1337,21 @@ namespace BiaoPanClock
                     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                     g.Clear(Color.Transparent);
 
+                    // 悬停 / 按下缓动动画（时钟计时器 40ms 驱动）
+                    am.Step("chrome", (hoverChrome && !dragging) ? 1f : 0f, 0.38f);
+                    am.Step("h:notes", hoverNotes ? 1f : 0f, 0.42f);
+                    am.Step("h:gear", hoverGear ? 1f : 0f, 0.42f);
+                    am.Step("h:close", hoverClose ? 1f : 0f, 0.42f);
+                    am.Step("p:notes", pressedChrome == "notes" ? 1f : 0f, 0.5f);
+                    am.Step("p:gear", pressedChrome == "gear" ? 1f : 0f, 0.5f);
+                    am.Step("p:close", pressedChrome == "close" ? 1f : 0f, 0.5f);
+
                     DrawFace(g, new Rectangle(0, 0, sz.Width, sz.Height), S, DateTime.Now);
                     DrawChrome(g);
                 }
 
                 Premultiply(layerBmp);
-                bool ulwOk = UpdateLayeredWindow();
-                if (Environment.GetEnvironmentVariable("BIAOPAN_DEBUG") == "1" && debugFrames < 5)
-                {
-                    debugFrames++;
-                    Color pxl = layerBmp.GetPixel(layerBmp.Width / 2, layerBmp.Height / 2);
-                    Program.LogDebug("frame size=" + sz.Width + "x" + sz.Height + " alpha=" + pxl.A +
-                                     " rgb=" + pxl.R + "," + pxl.G + "," + pxl.B + " ulw=" + ulwOk +
-                                     " err=" + Marshal.GetLastWin32Error());
-                }
+                UpdateLayeredWindow();
             }
             catch (Exception ex)
             {
@@ -1157,38 +1489,47 @@ namespace BiaoPanClock
         // ---------- 绘制 ----------
         private void DrawChrome(Graphics g)
         {
-            if (!hoverChrome || dragging) return;
-            DrawChromeButton(g, notesRect, "\u2261", hoverNotes);
-            DrawChromeButton(g, gearRect, "\u2699", hoverGear);
-            DrawChromeButton(g, closeRect, "\u2715", hoverClose);
+            float ca = am.Get("chrome");
+            if (ca <= 0.02f || dragging) return;
+            // 纸感胶囊工具条（淡入淡出）
+            float rad = pillRect.Height / 2f;
+            for (int i = 3; i >= 1; i--)
+            {
+                RectangleF sr = new RectangleF(pillRect.X - i * 1.5f, pillRect.Y - i * 0.8f + i * 1.6f,
+                                               pillRect.Width + i * 3f, pillRect.Height + i * 2.4f + 1f);
+                using (SolidBrush sb = new SolidBrush(Color.FromArgb((int)(9 * ca), 0, 0, 0)))
+                using (GraphicsPath sp = U.Rounded(sr, rad + i * 1.5f))
+                    g.FillPath(sb, sp);
+            }
+            using (GraphicsPath path = U.Rounded(new RectangleF(pillRect.X, pillRect.Y, pillRect.Width, pillRect.Height), rad))
+            {
+                using (SolidBrush b = new SolidBrush(Color.FromArgb((int)(246 * ca), 251, 250, 247))) g.FillPath(b, path);
+                using (Pen pen = new Pen(Color.FromArgb((int)(40 * ca), 38, 33, 28), 1f)) g.DrawPath(pen, path);
+            }
+            DrawChromeButton(g, notesRect, "\u2261", "notes");
+            DrawChromeButton(g, gearRect, "\u2699", "gear");
+            DrawChromeButton(g, closeRect, "\u2715", "close");
         }
 
-        private void DrawChromeButton(Graphics g, Rectangle r, string glyph, bool hover)
+        private void DrawChromeButton(Graphics g, Rectangle r, string glyph, string name)
         {
-            // 柔和投影
-            for (int k = 0; k < 3; k++)
+            float h = am.Get("h:" + name);
+            float pr = am.Get("p:" + name);
+            RectangleF rr = AnimMap.Scale(new RectangleF(r.X, r.Y, r.Width, r.Height), 1f + 0.10f * h - 0.18f * pr);
+            if (h > 0.01f)
             {
-                using (SolidBrush sb = new SolidBrush(Color.FromArgb(14, 0, 0, 0)))
-                {
-                    int off = (int)(2 * Program.UiScale) * (k + 1) / 2;
-                    g.FillEllipse(sb, r.X + off, r.Y + off, r.Width, r.Height);
-                }
+                using (GraphicsPath hp = U.Rounded(rr, rr.Height / 2f))
+                using (SolidBrush b = new SolidBrush(Color.FromArgb((int)(255 * h), 245, 231, 224)))
+                    g.FillPath(b, hp);
             }
-            using (SolidBrush b = new SolidBrush(Color.FromArgb(hover ? 248 : 224, 255, 255, 255)))
-            {
-                g.FillEllipse(b, r);
-            }
-            using (Pen p = new Pen(Color.FromArgb(40, 17, 24, 39), 1f))
-            {
-                g.DrawEllipse(p, r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1);
-            }
-            Font f = GetFont("Segoe UI Symbol", r.Height * 0.46f, false);
-            using (SolidBrush b = new SolidBrush(Color.FromArgb(220, 55, 65, 81)))
+            Font f = GetFont("Segoe UI Symbol", r.Height * 0.48f, false); // 缓存字体，不可 using 释放
+            Color gc = U.Mix(Color.FromArgb(225, 36, 33, 30), Color.FromArgb(235, 184, 91, 62), h);
+            using (SolidBrush b = new SolidBrush(gc))
             using (StringFormat sf = new StringFormat())
             {
                 sf.Alignment = StringAlignment.Center;
                 sf.LineAlignment = StringAlignment.Center;
-                g.DrawString(glyph, f, b, r, sf);
+                g.DrawString(glyph, f, b, rr, sf);
             }
         }
 
@@ -1305,6 +1646,7 @@ namespace BiaoPanClock
                     typo.Alignment = StringAlignment.Center;
                     typo.LineAlignment = StringAlignment.Center;
                     typo.FormatFlags = StringFormatFlags.NoWrap;
+                    bool numBold = !s.FontFamily.StartsWith("Segoe UI Light", StringComparison.OrdinalIgnoreCase);
                     for (int i = 0; i < 12; i++)
                     {
                         string txt = s.Labels[i];
@@ -1312,12 +1654,12 @@ namespace BiaoPanClock
                         txt = txt.Trim();
                         if (txt.Length == 0) continue;
 
-                        Font font = GetFontForText(txt, s.FontFamily, baseFs, true);
+                        Font font = GetFontForText(txt, s.FontFamily, baseFs, numBold);
                         SizeF mSize = g.MeasureString(txt, font, new PointF(10000f, 10000f), typo);
                         if (mSize.Width > maxW)
                         {
                             float nf = baseFs * (maxW / mSize.Width);
-                            font = GetFontForText(txt, s.FontFamily, nf, true);
+                            font = GetFontForText(txt, s.FontFamily, nf, numBold);
                         }
                         double ang = i / 12.0 * Math.PI * 2.0;
                         float x = cx + (float)Math.Sin(ang) * rn;
@@ -1520,6 +1862,10 @@ namespace BiaoPanClock
         private ContextMenuStrip menu;
         private SettingsForm settingsForm;
         private NotesForm notesForm;
+        private NotesBarForm notesBar;
+        private Timer notesSyncTimer;
+        private bool notesDirtyForm;
+        private bool notesDirtyBar;
         private Timer saveTimer;
         private Timer bootTimer;
         private Timer autoUpdateTimer;
@@ -1538,10 +1884,8 @@ namespace BiaoPanClock
         public TrayApp(bool startHidden, bool showSettings, bool testReminder)
         {
             S = Settings.Load();
-            Program.LogDebug("loaded power=" + S.PowerEnabled + " " + S.PowerHour + ":" + S.PowerMinute +
-                             " reminder=" + S.ReminderEnabled + " " + S.ReminderHour + ":" + S.ReminderMinute);
 
-            Clock = new ClockForm(S, OpenSettings, ExitApp, delegate { SaveSoon(); }, OpenNotes);
+            Clock = new ClockForm(S, OpenSettings, ExitApp, delegate { S.Save(); }, OpenNotes);
             Clock.VisibleChanged += delegate
             {
                 if (!Clock.Visible) NotifyHiddenOnce();
@@ -1572,7 +1916,9 @@ namespace BiaoPanClock
                 }
                 if (testReminder) Scheduler.ShowTestReminder();
                 if (S.ShowNotesOnStart) OpenNotes();
+                if (S.ShowNotesBar) OpenNotesBar();
                 if (Environment.GetEnvironmentVariable("BIAOPAN_TEST_NOTES") == "1") OpenNotes();
+                if (Environment.GetEnvironmentVariable("BIAOPAN_TEST_BAR") == "1") OpenNotesBar();
 
                 if (Environment.GetEnvironmentVariable("BIAOPAN_TEST_UPDATE") == "1")
                 {
@@ -1613,6 +1959,8 @@ namespace BiaoPanClock
         private void BuildTray()
         {
             menu = new ContextMenuStrip();
+            menu.Renderer = new MorningMenuRenderer();
+            menu.ForeColor = Gui.TextPrimary;
             menu.Font = new Font("Microsoft YaHei UI", 9f);
             menu.Opening += delegate { RebuildMenu(); };
 
@@ -1633,18 +1981,30 @@ namespace BiaoPanClock
             menu.Items.Add(Clock.Visible ? "隐藏表盘" : "显示表盘", null, delegate { ToggleClock(); });
             int pendingNotes = NoteStore.CountPending();
             menu.Items.Add(pendingNotes > 0 ? "待办便签（" + pendingNotes + " 项待办）…" : "待办便签…", null, delegate { OpenNotes(); });
+            menu.Items.Add("新建待办便签…", null, delegate { OpenNotesAdd(); });
+            ToolStripMenuItem notesBarItem = new ToolStripMenuItem("桌面便签条");
+            notesBarItem.Checked = S.ShowNotesBar;
+            notesBarItem.Click += delegate
+            {
+                S.ShowNotesBar = !S.ShowNotesBar;
+                S.Save();
+                if (S.ShowNotesBar) OpenNotesBar(); else HideNotesBar();
+                RefreshTrayTooltip();
+                if (settingsForm != null && !settingsForm.IsDisposed) settingsForm.ReloadUI();
+            };
+            menu.Items.Add(notesBarItem);
             menu.Items.Add("表盘设置...", null, delegate { OpenSettings(0); });
             menu.Items.Add(new ToolStripSeparator());
 
-            ToolStripMenuItem top = new ToolStripMenuItem("窗口置顶");
-            top.Checked = S.AlwaysOnTop;
-            top.Click += delegate
+            ToolStripMenuItem pin = new ToolStripMenuItem("固定到桌面（不遮挡其他窗口）");
+            pin.Checked = S.PinToDesktop;
+            pin.Click += delegate
             {
-                S.AlwaysOnTop = !S.AlwaysOnTop;
-                Clock.TopMost = S.AlwaysOnTop;
+                S.PinToDesktop = !S.PinToDesktop;
+                ApplyDesktopPinAll();
                 ApplyQuickChange();
             };
-            menu.Items.Add(top);
+            menu.Items.Add(pin);
 
             ToolStripMenuItem sec = new ToolStripMenuItem("显示秒针");
             sec.Checked = S.ShowSecond;
@@ -1673,17 +2033,26 @@ namespace BiaoPanClock
             };
             menu.Items.Add(lockPos);
 
+            ToolStripMenuItem lockNotes = new ToolStripMenuItem("锁定便签位置");
+            lockNotes.Checked = S.LockNotesPosition;
+            lockNotes.Click += delegate
+            {
+                S.LockNotesPosition = !S.LockNotesPosition;
+                ApplyQuickChange();
+            };
+            menu.Items.Add(lockNotes);
+
             menu.Items.Add(new ToolStripSeparator());
 
             string rem = S.ReminderEnabled
                 ? string.Format("{0:00}:{1:00}", S.ReminderHour, S.ReminderMinute)
                 : "未启用";
-            menu.Items.Add("下班提醒：" + rem, null, delegate { OpenSettings(1); });
+            menu.Items.Add("下班提醒：" + rem, null, delegate { OpenSettings(2); });
 
             string pwr = S.PowerEnabled
                 ? string.Format("{0:00}:{1:00}", S.PowerHour, S.PowerMinute)
                 : "未启用";
-            menu.Items.Add("定时" + S.PowerAction + "：" + pwr, null, delegate { OpenSettings(2); });
+            menu.Items.Add("定时" + S.PowerAction + "：" + pwr, null, delegate { OpenSettings(3); });
 
             if (Scheduler.CountdownActive)
             {
@@ -1721,6 +2090,12 @@ namespace BiaoPanClock
             if (settingsForm != null && !settingsForm.IsDisposed) settingsForm.ReloadUI();
         }
 
+        public void ApplyDesktopPinAll()
+        {
+            if (Clock != null && !Clock.IsDisposed) Clock.ApplyDesktopPin();
+            if (notesBar != null && !notesBar.IsDisposed) notesBar.ApplyDesktopPin();
+        }
+
         public static void SetAutostart(bool on, bool hidden)
         {
             try
@@ -1748,8 +2123,8 @@ namespace BiaoPanClock
         {
             Clock.Show();
             if (Clock.WindowState == FormWindowState.Minimized) Clock.WindowState = FormWindowState.Normal;
-            Clock.Activate();
             Clock.RefreshClock();
+            Clock.ApplyDesktopPin();
         }
 
         public void ToggleClock()
@@ -1773,12 +2148,10 @@ namespace BiaoPanClock
         {
             if (settingsForm == null || settingsForm.IsDisposed)
             {
-                Clock.TopMost = false; // 设置窗口打开期间不被悬浮钟表遮挡
                 settingsForm = new SettingsForm(S, this);
                 settingsForm.FormClosed += delegate
                 {
                     settingsForm = null;
-                    Clock.TopMost = S.AlwaysOnTop;
                 };
                 settingsForm.Show();
             }
@@ -1793,7 +2166,12 @@ namespace BiaoPanClock
         {
             if (notesForm == null || notesForm.IsDisposed)
             {
-                notesForm = new NotesForm(S, delegate { SaveSoon(); }, delegate { OpenSettings(0); });
+                notesForm = new NotesForm(S, delegate
+                {
+                    S.Save();
+                    if (notesBar != null && !notesBar.IsDisposed) notesBar.Invalidate();
+                }, delegate { OpenSettings(0); });
+                notesForm.NotesChanged += delegate { OnNotesDataChanged(notesForm); };
                 notesForm.Show();
             }
             else
@@ -1805,9 +2183,81 @@ namespace BiaoPanClock
             notesForm.Activate();
         }
 
+        public void OpenNotesAdd()
+        {
+            OpenNotes();
+            if (notesForm != null && !notesForm.IsDisposed) notesForm.ShowAndAdd();
+        }
+
+        public void OpenNotesBar()
+        {
+            if (notesBar == null || notesBar.IsDisposed)
+            {
+                notesBar = new NotesBarForm(S, delegate { S.Save(); });
+                notesBar.OpenFull = delegate { OpenNotes(); };
+                notesBar.AddNew = delegate { OpenNotesAdd(); };
+                notesBar.Changed += delegate { OnNotesDataChanged(notesBar); };
+                notesBar.Show();
+            }
+            else
+            {
+                notesBar.Reload();
+                notesBar.Show();
+            }
+            notesBar.BringToFront();
+        }
+
+        public void HideNotesBar()
+        {
+            if (notesBar != null && !notesBar.IsDisposed) notesBar.Hide();
+        }
+
+        public void OnNotesSettingChanged()
+        {
+            S.Save();
+            if (S.ShowNotesBar) OpenNotesBar(); else HideNotesBar();
+            RefreshTrayTooltip();
+        }
+
+        private void OnNotesDataChanged(object source)
+        {
+            // 跨窗口刷新改为异步延后（30ms），避免在保存/鼠标事件栈内重入导致崩溃
+            if (!ReferenceEquals(source, notesForm) && notesForm != null && !notesForm.IsDisposed) notesDirtyForm = true;
+            if (!ReferenceEquals(source, notesBar) && notesBar != null && !notesBar.IsDisposed) notesDirtyBar = true;
+            if (notesSyncTimer == null)
+            {
+                notesSyncTimer = new Timer();
+                notesSyncTimer.Interval = 30;
+                notesSyncTimer.Tick += delegate
+                {
+                    notesSyncTimer.Stop();
+                    try
+                    {
+                        if (notesDirtyForm && notesForm != null && !notesForm.IsDisposed)
+                        {
+                            notesDirtyForm = false;
+                            notesForm.ReloadFromStore();
+                        }
+                        if (notesDirtyBar && notesBar != null && !notesBar.IsDisposed)
+                        {
+                            notesDirtyBar = false;
+                            notesBar.Reload();
+                        }
+                        RefreshTrayTooltip();
+                    }
+                    catch (Exception ex)
+                    {
+                        Program.LogError("SyncNotesViews", ex);
+                    }
+                };
+            }
+            notesSyncTimer.Stop();
+            notesSyncTimer.Start();
+        }
+
         public void OnSettingsChanged()
         {
-            Clock.TopMost = S.AlwaysOnTop;
+            ApplyDesktopPinAll();
             Clock.RefreshClock();
             SaveSoon();
             RefreshTrayTooltip();
@@ -1819,6 +2269,8 @@ namespace BiaoPanClock
             try
             {
                 string t = "表盘时钟";
+                int pending = NoteStore.CountPending();
+                if (pending > 0) t += " · 待办 " + pending;
                 if (S.ReminderEnabled)
                     t += " · 提醒 " + string.Format("{0:00}:{1:00}", S.ReminderHour, S.ReminderMinute);
                 if (S.PowerEnabled)
@@ -2104,6 +2556,8 @@ namespace BiaoPanClock
             if (exiting) return;
             exiting = true;
             try { Clock.SaveBoundsNow(); } catch { }
+            try { if (notesForm != null && !notesForm.IsDisposed) notesForm.SavePosition(); } catch { }
+            try { if (notesBar != null && !notesBar.IsDisposed) notesBar.SavePosition(); } catch { }
             S.Save();
             if (Tray != null)
             {
@@ -2114,6 +2568,8 @@ namespace BiaoPanClock
             if (saveTimer != null) saveTimer.Dispose();
             if (bootTimer != null) bootTimer.Dispose();
             if (notesForm != null && !notesForm.IsDisposed) notesForm.Dispose();
+            if (notesBar != null && !notesBar.IsDisposed) notesBar.Dispose();
+            if (notesSyncTimer != null) notesSyncTimer.Dispose();
             Clock.Dispose();
             ExitThread();
         }
@@ -2130,6 +2586,7 @@ namespace BiaoPanClock
         private ReminderForm reminderForm;
         private CountdownForm countdown;
         private DateTime? snoozeAt;
+        private string lastNoteMinute = "";
 
         public Scheduler(TrayApp app)
         {
@@ -2193,6 +2650,30 @@ namespace BiaoPanClock
                 DateTime main = SafeTime(now, s.PowerHour, s.PowerMinute);
                 if (Due(now, main) && Mark("pw" + now.ToString("yyyyMMdd")))
                     StartCountdown();
+            }
+
+            if (s.NoteRemindEnabled)
+            {
+                string minuteKey = now.ToString("yyyyMMddHHmm");
+                if (minuteKey != lastNoteMinute)
+                {
+                    lastNoteMinute = minuteKey;
+                    string hm = now.ToString("HH:mm");
+                    string dueText = null;
+                    foreach (NoteItem n in NoteStore.Load())
+                    {
+                        if (n.Done || string.IsNullOrEmpty(n.Time)) continue;
+                        DateTime nd;
+                        if (NoteDates.TryParse(n.Due, out nd) && nd.Date != now.Date) continue; // 只在截止日当天提醒
+                        if (n.Time == hm && Mark("nt" + n.Id + ":" + minuteKey))
+                            dueText = (dueText == null ? "" : dueText + "；") + n.Text;
+                    }
+                    if (dueText != null)
+                    {
+                        app.Balloon("待办提醒", dueText);
+                        try { SystemSounds.Asterisk.Play(); } catch { }
+                    }
+                }
             }
         }
 
@@ -2320,7 +2801,7 @@ namespace BiaoPanClock
             ShowInTaskbar = true;
             ClientSize = new Size(470, 240);
             Font = new Font("Microsoft YaHei UI", 9.5f);
-            BackColor = Color.White;
+            BackColor = Gui.Paper;
 
             Panel stripe = new Panel();
             stripe.SetBounds(0, 0, 470, 7);
@@ -2389,7 +2870,7 @@ namespace BiaoPanClock
             ShowInTaskbar = true;
             ClientSize = new Size(420, 184);
             Font = new Font("Microsoft YaHei UI", 9.5f);
-            BackColor = Color.White;
+            BackColor = Gui.Paper;
 
             Panel stripe = new Panel();
             stripe.SetBounds(0, 0, 420, 6);
@@ -2489,7 +2970,7 @@ namespace BiaoPanClock
             ShowInTaskbar = true;
             ClientSize = new Size(420, 176);
             Font = new Font("Microsoft YaHei UI", 9.5f);
-            BackColor = Color.White;
+            BackColor = Gui.Paper;
 
             lbl = new Label();
             lbl.SetBounds(24, 26, 372, 24);
@@ -2580,977 +3061,6 @@ namespace BiaoPanClock
         {
             try { wc.CancelAsync(); } catch { }
             base.OnFormClosing(e);
-        }
-    }
-
-    // ------------------------------------------------------------
-    //  设置窗口
-    // ------------------------------------------------------------
-    public class SettingsForm : Form
-    {
-        private readonly Settings S;
-        private readonly TrayApp app;
-        private readonly Panel contentHost;
-        private readonly Panel[] pages = new Panel[4];
-        private readonly Button[] navs = new Button[4];
-        private readonly Dictionary<string, Button> swatches = new Dictionary<string, Button>();
-        private readonly TextBox[] labelBoxes = new TextBox[12];
-
-        private ComboBox cboFont;
-        private NumericUpDown numScale;
-        private ComboBox cboDateFont;
-        private NumericUpDown numDateScale;
-        private CheckBox chkNumbers, chkSecond, chkSmooth, chkShadow, chkTopMost, chkDate, chkLock;
-        private Label lblDialImage;
-        private PictureBox pboxDialImage;
-        private Button btnClearDial;
-        private NumericUpDown numSize;
-        private CheckBox chkReminder;
-        private DateTimePicker dtpReminder;
-        private NumericUpDown numAdvance;
-        private TextBox txtReminder;
-        private CheckBox chkPopup;
-        private CheckBox chkPower;
-        private ComboBox cboPowerAction;
-        private DateTimePicker dtpPower;
-        private Label lblPowerNext;
-        private CheckBox chkAuto, chkStartHidden, chkCloseToTray;
-        private CheckBox chkAutoUpdate;
-        private CheckBox chkShowNotes;
-
-        private bool loading = true;
-        private int currentPage;
-
-        private static readonly string[][] Presets =
-        {
-            new string[] { "经典黑白", "#FFFFFF", "#111111", "#111111", "#111111", "#D0021B", "#111111", "#FFFFFF" },
-            new string[] { "暗夜",     "#171B22", "#8B95A3", "#E9EDF3", "#F5F7FA", "#FF4D5E", "#F5F7FA", "#171B22" },
-            new string[] { "复古",     "#FBF6EC", "#5A4A38", "#42352A", "#42352A", "#B3541E", "#42352A", "#FBF6EC" },
-            new string[] { "海军蓝",   "#FFFFFF", "#2F6FED", "#1B3A6B", "#1B3A6B", "#FF5A5F", "#1B3A6B", "#FFFFFF" },
-            new string[] { "玫瑰金",   "#FFF8F5", "#D8B4A4", "#7C4B3E", "#7C4B3E", "#E06666", "#7C4B3E", "#FFF8F5" }
-        };
-
-        public SettingsForm(Settings s, TrayApp app)
-        {
-            S = s;
-            this.app = app;
-
-            Text = "表盘时钟 · 设置";
-            if (Program.AppIcon != null) Icon = Program.AppIcon;
-            ClientSize = new Size(900, 660);
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
-            MinimizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            Font = new Font("Microsoft YaHei UI", 9f);
-            BackColor = Gui.PageBg;
-            AutoScaleMode = AutoScaleMode.None;
-
-            Panel sidebar = new Panel();
-            sidebar.SetBounds(0, 0, 196, 660);
-            sidebar.BackColor = Color.White;
-            Controls.Add(sidebar);
-
-            Label title = Gui.Label("表盘时钟", Gui.TextPrimary, 17f, true);
-            title.SetBounds(24, 28, 150, 38);
-            sidebar.Controls.Add(title);
-
-            Label subtitle = Gui.Label("悬浮圆形桌面钟表", Gui.TextSecondary, 8.5f, false);
-            subtitle.SetBounds(24, 64, 160, 22);
-            sidebar.Controls.Add(subtitle);
-
-            string[] navNames = { "外观", "提醒", "电源", "启动" };
-            for (int i = 0; i < 4; i++)
-            {
-                Button nav = new Button();
-                nav.Text = navNames[i];
-                nav.TextAlign = ContentAlignment.MiddleLeft;
-                nav.Padding = new Padding(18, 0, 0, 0);
-                nav.FlatStyle = FlatStyle.Flat;
-                nav.FlatAppearance.BorderSize = 0;
-                nav.BackColor = Color.White;
-                nav.ForeColor = Gui.TextSecondary;
-                nav.Font = new Font("Microsoft YaHei UI", 10f);
-                nav.Cursor = Cursors.Hand;
-                nav.SetBounds(16, 108 + i * 48, 164, 42);
-                int idx = i;
-                nav.Click += delegate { SelectTab(idx); };
-                nav.MouseEnter += delegate { if (currentPage != idx) nav.BackColor = Color.FromArgb(249, 250, 252); };
-                nav.MouseLeave += delegate { if (currentPage != idx) nav.BackColor = Color.White; };
-                sidebar.Controls.Add(nav);
-                navs[i] = nav;
-            }
-
-            Label foot = Gui.Label("设置会自动保存", Color.FromArgb(156, 163, 175), 8f, false);
-            foot.SetBounds(24, 620, 160, 20);
-            sidebar.Controls.Add(foot);
-
-            Panel divider = new Panel();
-            divider.SetBounds(196, 0, 1, 660);
-            divider.BackColor = Gui.Border;
-            Controls.Add(divider);
-
-            contentHost = new Panel();
-            contentHost.SetBounds(197, 0, 703, 660);
-            contentHost.BackColor = Gui.PageBg;
-            Controls.Add(contentHost);
-
-            for (int i = 0; i < 4; i++)
-            {
-                Panel page = new Panel();
-                page.Bounds = contentHost.ClientRectangle;
-                page.AutoScroll = true;
-                page.BackColor = Gui.PageBg;
-                page.Visible = false;
-                contentHost.Controls.Add(page);
-                pages[i] = page;
-            }
-
-            BuildAppearance(pages[0]);
-            BuildReminder(pages[1]);
-            BuildPower(pages[2]);
-            BuildStartup(pages[3]);
-
-            SyncUI();
-            loading = false;
-            SelectTab(0);
-            RefreshStatus();
-            DpiScaling.Apply(this, Program.UiScale);
-        }
-
-        // ---------- 页面构建 ----------
-        private Card NewCard(Panel page, string title, int y, int h)
-        {
-            Card c = new Card();
-            c.Title = title;
-            c.SetBounds(24, y, 656, h);
-            page.Controls.Add(c);
-            return c;
-        }
-
-        private void BuildAppearance(Panel p)
-        {
-            // 配色预设
-            Card cPreset = NewCard(p, "配色方案", 20, 118);
-            for (int i = 0; i < Presets.Length; i++)
-            {
-                string[] pr = Presets[i];
-                Button b = new Button();
-                b.Text = pr[0];
-                b.FlatStyle = FlatStyle.Flat;
-                b.FlatAppearance.BorderSize = 1;
-                b.FlatAppearance.BorderColor = Color.FromArgb(205, 210, 220);
-                b.BackColor = U.Col(pr[1], Color.White);
-                b.ForeColor = U.Col(pr[3], Color.Black);
-                b.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
-                b.Cursor = Cursors.Hand;
-                b.SetBounds(18 + i * 126, 50, 118, 42);
-                int pi = i;
-                b.Click += delegate { ApplyPreset(Presets[pi]); };
-                cPreset.Controls.Add(b);
-            }
-
-            // 颜色
-            Card cColor = NewCard(p, "颜色", 150, 212);
-            AddColorRow(cColor, "DialBg", "表盘背景", 18, 50);
-            AddColorRow(cColor, "TickColor", "刻度", 18, 90);
-            AddColorRow(cColor, "HandColor", "时针 / 分针", 18, 130);
-            AddColorRow(cColor, "HubColor", "中心圆点", 18, 170);
-            AddColorRow(cColor, "NumberColor", "数字", 334, 50);
-            AddColorRow(cColor, "SecondColor", "秒针", 334, 90);
-            AddColorRow(cColor, "HubInnerColor", "中心内点", 334, 130);
-            AddColorRow(cColor, "DateColor", "日期颜色", 334, 170);
-
-            // 表盘图片
-            Card cPhoto = NewCard(p, "表盘图片", 374, 122);
-            Button btnPick = Gui.SecondaryButton("选择图片…");
-            btnPick.SetBounds(18, 50, 124, 34);
-            btnPick.Click += delegate { PickDialImage(); };
-            cPhoto.Controls.Add(btnPick);
-
-            btnClearDial = Gui.SecondaryButton("清除");
-            btnClearDial.SetBounds(152, 50, 88, 34);
-            btnClearDial.Click += delegate { ClearDialImage(); };
-            cPhoto.Controls.Add(btnClearDial);
-
-            lblDialImage = Gui.Label("未使用自定义图片", Gui.TextSecondary, 8.5f, false);
-            lblDialImage.SetBounds(252, 55, 306, 24);
-            lblDialImage.AutoEllipsis = true;
-            cPhoto.Controls.Add(lblDialImage);
-
-            pboxDialImage = new PictureBox();
-            pboxDialImage.SetBounds(572, 40, 64, 64);
-            pboxDialImage.SizeMode = PictureBoxSizeMode.Zoom;
-            pboxDialImage.BackColor = Color.White;
-            pboxDialImage.BorderStyle = BorderStyle.FixedSingle;
-            cPhoto.Controls.Add(pboxDialImage);
-
-            Label photoHint = Gui.Label("图片会按圆形裁切并铺满表盘，建议使用正方形图片。",
-                Color.FromArgb(156, 163, 175), 8f, false);
-            photoHint.SetBounds(18, 94, 540, 20);
-            cPhoto.Controls.Add(photoHint);
-
-            // 表盘文字
-            Card cText = NewCard(p, "表盘文字与字体", 504, 316);
-            for (int i = 0; i < 12; i++)
-            {
-                int col = i % 4;
-                int row = i / 4;
-                int x = 18 + col * 156;
-                int y = 50 + row * 58;
-
-                Label cap = Gui.Label((i == 0 ? "12" : i.ToString()) + " 点位置", Gui.TextSecondary, 7.5f, false);
-                cap.SetBounds(x, y, 130, 16);
-                cText.Controls.Add(cap);
-
-                TextBox tb = new TextBox();
-                tb.SetBounds(x, y + 18, 130, 26);
-                tb.MaxLength = 12;
-                Gui.StyleTextBox(tb);
-                int idx = i;
-                tb.TextChanged += delegate
-                {
-                    if (loading) return;
-                    S.Labels[idx] = tb.Text;
-                    Changed();
-                };
-                cText.Controls.Add(tb);
-                labelBoxes[i] = tb;
-            }
-
-            Label lf = Gui.Label("数字字体", Gui.TextSecondary, 9f, false);
-            lf.SetBounds(18, 228, 60, 26);
-            cText.Controls.Add(lf);
-
-            cboFont = new ComboBox();
-            cboFont.DropDownStyle = ComboBoxStyle.DropDownList;
-            cboFont.SetBounds(84, 226, 132, 28);
-            cboFont.Items.AddRange(new object[] { "Segoe UI", "Microsoft YaHei UI", "Arial", "Georgia", "Consolas", "Bahnschrift" });
-            cboFont.SelectedIndexChanged += delegate
-            {
-                if (loading || cboFont.SelectedItem == null) return;
-                S.FontFamily = (string)cboFont.SelectedItem;
-                Changed();
-            };
-            cText.Controls.Add(cboFont);
-
-            Label ls = Gui.Label("字号", Gui.TextSecondary, 9f, false);
-            ls.SetBounds(236, 228, 34, 26);
-            cText.Controls.Add(ls);
-
-            numScale = new NumericUpDown();
-            numScale.SetBounds(272, 226, 64, 28);
-            numScale.Minimum = 60;
-            numScale.Maximum = 200;
-            numScale.Increment = 5;
-            numScale.ValueChanged += delegate
-            {
-                if (loading) return;
-                S.NumberScale = (int)numScale.Value;
-                Changed();
-            };
-            cText.Controls.Add(numScale);
-
-            Label lpct = Gui.Label("%", Gui.TextSecondary, 9f, false);
-            lpct.SetBounds(340, 228, 20, 26);
-            cText.Controls.Add(lpct);
-
-            // 日期字体（默认跟随数字字体）
-            Label ldf = Gui.Label("日期字体", Gui.TextSecondary, 9f, false);
-            ldf.SetBounds(18, 270, 60, 26);
-            cText.Controls.Add(ldf);
-
-            cboDateFont = new ComboBox();
-            cboDateFont.DropDownStyle = ComboBoxStyle.DropDownList;
-            cboDateFont.SetBounds(84, 268, 132, 28);
-            cboDateFont.Items.Add("跟随数字字体");
-            cboDateFont.Items.AddRange(new object[] { "Segoe UI", "Microsoft YaHei UI", "Arial", "Georgia", "Consolas", "Bahnschrift" });
-            cboDateFont.SelectedIndexChanged += delegate
-            {
-                if (loading || cboDateFont.SelectedIndex < 0) return;
-                S.DateFontFamily = cboDateFont.SelectedIndex <= 0 ? "" : (string)cboDateFont.SelectedItem;
-                Changed();
-            };
-            cText.Controls.Add(cboDateFont);
-
-            Label lds = Gui.Label("字号", Gui.TextSecondary, 9f, false);
-            lds.SetBounds(236, 270, 34, 26);
-            cText.Controls.Add(lds);
-
-            numDateScale = new NumericUpDown();
-            numDateScale.SetBounds(272, 268, 64, 28);
-            numDateScale.Minimum = 50;
-            numDateScale.Maximum = 300;
-            numDateScale.Increment = 5;
-            numDateScale.ValueChanged += delegate
-            {
-                if (loading) return;
-                S.DateScale = (int)numDateScale.Value;
-                Changed();
-            };
-            cText.Controls.Add(numDateScale);
-
-            Label lpct2 = Gui.Label("%", Gui.TextSecondary, 9f, false);
-            lpct2.SetBounds(340, 270, 20, 26);
-            cText.Controls.Add(lpct2);
-
-            // 显示与尺寸
-            Card cShow = NewCard(p, "显示与尺寸", 832, 178);
-            chkNumbers = MakeCheck(cShow, "显示数字", 18, 50, 120);
-            chkSecond = MakeCheck(cShow, "显示秒针", 160, 50, 112);
-            chkSmooth = MakeCheck(cShow, "秒针平滑扫动", 288, 50, 140);
-            chkShadow = MakeCheck(cShow, "指针阴影", 452, 50, 112);
-            chkTopMost = MakeCheck(cShow, "窗口置顶", 18, 82, 112);
-            chkDate = MakeCheck(cShow, "显示日期", 160, 82, 112);
-            chkLock = MakeCheck(cShow, "锁定位置", 288, 82, 112);
-            chkLock.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.LockPosition = chkLock.Checked;
-                Changed();
-            };
-
-            chkNumbers.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.ShowNumbers = chkNumbers.Checked;
-                Changed();
-            };
-            chkSecond.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.ShowSecond = chkSecond.Checked;
-                Changed();
-            };
-            chkSmooth.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.Smooth = chkSmooth.Checked;
-                Changed();
-            };
-            chkShadow.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.HandShadow = chkShadow.Checked;
-                Changed();
-            };
-            chkTopMost.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.AlwaysOnTop = chkTopMost.Checked;
-                Changed();
-            };
-            chkDate.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.ShowDate = chkDate.Checked;
-                Changed();
-            };
-
-            Label lsize = Gui.Label("表盘直径", Gui.TextSecondary, 9f, false);
-            lsize.SetBounds(18, 122, 64, 28);
-            cShow.Controls.Add(lsize);
-
-            numSize = new NumericUpDown();
-            numSize.SetBounds(84, 120, 80, 28);
-            numSize.Minimum = 220;
-            numSize.Maximum = 1600;
-            numSize.Increment = 20;
-            numSize.ValueChanged += delegate
-            {
-                if (loading) return;
-                app.Clock.SetDialSize((int)numSize.Value);
-            };
-            cShow.Controls.Add(numSize);
-
-            Label lhint = Gui.Label("像素 · Ctrl+滚轮 可快捷缩放", Color.FromArgb(156, 163, 175), 8f, false);
-            lhint.SetBounds(172, 124, 260, 24);
-            cShow.Controls.Add(lhint);
-
-            Button reset = Gui.SecondaryButton("恢复默认外观");
-            reset.SetBounds(486, 116, 130, 34);
-            reset.Click += delegate { ResetAppearance(); };
-            cShow.Controls.Add(reset);
-        }
-
-        private void BuildReminder(Panel p)
-        {
-            Card c = NewCard(p, "下班提醒", 20, 330);
-
-            chkReminder = MakeCheck(c, "启用下班提醒", 18, 48, 300);
-            chkReminder.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.ReminderEnabled = chkReminder.Checked;
-                Changed();
-            };
-
-            Label l1 = Gui.Label("提醒时间", Gui.TextSecondary, 9f, false);
-            l1.SetBounds(18, 88, 70, 28);
-            c.Controls.Add(l1);
-
-            dtpReminder = new DateTimePicker();
-            dtpReminder.Format = DateTimePickerFormat.Custom;
-            dtpReminder.CustomFormat = "HH:mm";
-            dtpReminder.ShowUpDown = true;
-            dtpReminder.SetBounds(100, 86, 92, 28);
-            dtpReminder.ValueChanged += delegate
-            {
-                if (loading) return;
-                S.ReminderHour = dtpReminder.Value.Hour;
-                S.ReminderMinute = dtpReminder.Value.Minute;
-                Changed();
-            };
-            c.Controls.Add(dtpReminder);
-
-            Label l2 = Gui.Label("提前提醒", Gui.TextSecondary, 9f, false);
-            l2.SetBounds(216, 88, 64, 28);
-            c.Controls.Add(l2);
-
-            numAdvance = new NumericUpDown();
-            numAdvance.SetBounds(284, 86, 64, 28);
-            numAdvance.Minimum = 0;
-            numAdvance.Maximum = 180;
-            numAdvance.ValueChanged += delegate
-            {
-                if (loading) return;
-                S.ReminderAdvance = (int)numAdvance.Value;
-                Changed();
-            };
-            c.Controls.Add(numAdvance);
-
-            Label l3 = Gui.Label("分钟（0 表示不提前）", Color.FromArgb(156, 163, 175), 8.5f, false);
-            l3.SetBounds(356, 88, 220, 28);
-            c.Controls.Add(l3);
-
-            Label l4 = Gui.Label("提醒内容", Gui.TextSecondary, 9f, false);
-            l4.SetBounds(18, 126, 70, 28);
-            c.Controls.Add(l4);
-
-            txtReminder = new TextBox();
-            txtReminder.SetBounds(100, 124, 520, 28);
-            txtReminder.MaxLength = 120;
-            Gui.StyleTextBox(txtReminder);
-            txtReminder.TextChanged += delegate
-            {
-                if (loading) return;
-                S.ReminderText = txtReminder.Text;
-                Changed();
-            };
-            c.Controls.Add(txtReminder);
-
-            chkPopup = MakeCheck(c, "同时弹出提醒窗口（否则仅托盘气泡）", 100, 162, 440);
-            chkPopup.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.ReminderPopup = chkPopup.Checked;
-                Changed();
-            };
-
-            Button btnTest = Gui.SecondaryButton("立即测试提醒");
-            btnTest.SetBounds(100, 200, 140, 36);
-            btnTest.Click += delegate { app.Scheduler.ShowTestReminder(); };
-            c.Controls.Add(btnTest);
-
-            Label hint = Gui.Label("", Color.FromArgb(156, 163, 175), 8.5f, false);
-            hint.SetBounds(100, 246, 520, 60);
-            hint.Text = "到点后会弹出提醒；可提前 N 分钟再提醒一次。\r\n弹窗中可选择「10 分钟后再提醒」，提醒每天只触发一次。\r\n程序需保持运行（可隐藏在托盘）。";
-            c.Controls.Add(hint);
-
-            Card info = NewCard(p, "小贴士", 364, 120);
-            Label it = Gui.Label("", Gui.TextSecondary, 8.5f, false);
-            it.SetBounds(18, 46, 610, 64);
-            it.Text = "· 下班提醒与定时电源是两个独立功能，可分别启用。\r\n· 修改后自动保存，无需点击保存按钮。\r\n· 右键托盘图标可快速开关秒针、日期与置顶。";
-            info.Controls.Add(it);
-        }
-
-        private void BuildPower(Panel p)
-        {
-            Card c = NewCard(p, "定时电源操作（每天）", 20, 236);
-
-            chkPower = MakeCheck(c, "启用定时电源操作", 18, 48, 300);
-            chkPower.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.PowerEnabled = chkPower.Checked;
-                Changed();
-                RefreshStatus();
-            };
-
-            Label l1 = Gui.Label("操作", Gui.TextSecondary, 9f, false);
-            l1.SetBounds(18, 88, 40, 28);
-            c.Controls.Add(l1);
-
-            cboPowerAction = new ComboBox();
-            cboPowerAction.DropDownStyle = ComboBoxStyle.DropDownList;
-            cboPowerAction.SetBounds(64, 86, 108, 28);
-            cboPowerAction.Items.AddRange(new object[] { "关机", "重启", "休眠", "睡眠" });
-            cboPowerAction.SelectedIndexChanged += delegate
-            {
-                if (loading || cboPowerAction.SelectedItem == null) return;
-                S.PowerAction = (string)cboPowerAction.SelectedItem;
-                Changed();
-                RefreshStatus();
-            };
-            c.Controls.Add(cboPowerAction);
-
-            Label l2 = Gui.Label("时间", Gui.TextSecondary, 9f, false);
-            l2.SetBounds(200, 88, 40, 28);
-            c.Controls.Add(l2);
-
-            dtpPower = new DateTimePicker();
-            dtpPower.Format = DateTimePickerFormat.Custom;
-            dtpPower.CustomFormat = "HH:mm";
-            dtpPower.ShowUpDown = true;
-            dtpPower.SetBounds(246, 86, 92, 28);
-            dtpPower.ValueChanged += delegate
-            {
-                if (loading) return;
-                S.PowerHour = dtpPower.Value.Hour;
-                S.PowerMinute = dtpPower.Value.Minute;
-                Changed();
-                RefreshStatus();
-            };
-            c.Controls.Add(dtpPower);
-
-            lblPowerNext = Gui.Label("定时未启用", Gui.TextSecondary, 8.5f, false);
-            lblPowerNext.SetBounds(18, 128, 600, 24);
-            c.Controls.Add(lblPowerNext);
-
-            Button cancel = Gui.SecondaryButton("取消当前倒计时");
-            cancel.SetBounds(18, 160, 150, 36);
-            cancel.Click += delegate
-            {
-                app.Scheduler.CancelCountdown();
-                RefreshStatus();
-            };
-            c.Controls.Add(cancel);
-
-            Label note = Gui.Label("到点会先弹出 60 秒倒计时窗口，可随时取消；关机/重启前会再次确认。",
-                Color.FromArgb(156, 163, 175), 8.5f, false);
-            note.SetBounds(18, 202, 600, 24);
-            c.Controls.Add(note);
-
-            Card now = NewCard(p, "立即执行", 272, 118);
-            AddActionButton(now, "立即关机", 18, 48, 130, "关机");
-            AddActionButton(now, "立即重启", 166, 48, 130, "重启");
-            AddActionButton(now, "立即休眠", 314, 48, 130, "休眠");
-            AddActionButton(now, "立即睡眠", 462, 48, 130, "睡眠");
-
-            Label lnote = Gui.Label("执行前会弹出确认提示；若休眠不可用，请先在系统电源选项中开启休眠。",
-                Color.FromArgb(156, 163, 175), 8.5f, false);
-            lnote.SetBounds(18, 90, 620, 22);
-            now.Controls.Add(lnote);
-        }
-
-        private void BuildStartup(Panel p)
-        {
-            Card c = NewCard(p, "启动与托盘", 20, 232);
-
-            chkAuto = MakeCheck(c, "开机自动启动（写入当前用户启动项）", 18, 46, 440);
-            chkAuto.CheckedChanged += delegate { AutostartChanged(); };
-
-            chkStartHidden = MakeCheck(c, "开机启动时直接隐藏到托盘", 18, 78, 440);
-            chkStartHidden.CheckedChanged += delegate { AutostartChanged(); };
-
-            chkCloseToTray = MakeCheck(c, "关闭表盘窗口时隐藏到托盘（而不是退出程序）", 18, 110, 500);
-            chkCloseToTray.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.CloseToTray = chkCloseToTray.Checked;
-                S.Save();
-            };
-
-            chkShowNotes = MakeCheck(c, "启动时显示待办便签", 18, 142, 440);
-            chkShowNotes.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.ShowNotesOnStart = chkShowNotes.Checked;
-                S.Save();
-            };
-
-            Label lp = Gui.Label("程序路径：" + Application.ExecutablePath, Color.FromArgb(156, 163, 175), 8f, false);
-            lp.SetBounds(18, 180, 620, 24);
-            lp.AutoEllipsis = true;
-            c.Controls.Add(lp);
-
-            Card c2 = NewCard(p, "设置文件", 268, 116);
-            Label l2 = Gui.Label(Settings.ConfigPath, Color.FromArgb(156, 163, 175), 8f, false);
-            l2.SetBounds(18, 48, 500, 24);
-            l2.AutoEllipsis = true;
-            c2.Controls.Add(l2);
-
-            Button open = Gui.SecondaryButton("打开所在文件夹");
-            open.SetBounds(18, 76, 150, 32);
-            open.Click += delegate
-            {
-                try
-                {
-                    Directory.CreateDirectory(Settings.ConfigDir);
-                    Process.Start("explorer.exe", "\"" + Settings.ConfigDir + "\"");
-                }
-                catch { }
-            };
-            c2.Controls.Add(open);
-
-            // 关于与更新
-            Card c3 = NewCard(p, "关于与更新", 400, 186);
-            Label lv = Gui.Label("当前版本：v" + Program.AppVersion, Gui.TextPrimary, 9.5f, true);
-            lv.SetBounds(18, 48, 320, 24);
-            c3.Controls.Add(lv);
-
-            Label lr = Gui.Label("项目地址：" + Program.RepoUrl, Color.FromArgb(156, 163, 175), 8f, false);
-            lr.SetBounds(18, 74, 520, 22);
-            lr.AutoEllipsis = true;
-            c3.Controls.Add(lr);
-
-            Button btnCheck = Gui.SecondaryButton("检查更新");
-            btnCheck.SetBounds(18, 104, 120, 34);
-            btnCheck.Click += delegate { app.CheckForUpdates(false); };
-            c3.Controls.Add(btnCheck);
-
-            Button btnRepo = Gui.SecondaryButton("打开项目主页");
-            btnRepo.SetBounds(150, 104, 130, 34);
-            btnRepo.Click += delegate
-            {
-                try { Process.Start(Program.RepoUrl); } catch { }
-            };
-            c3.Controls.Add(btnRepo);
-
-            chkAutoUpdate = MakeCheck(c3, "启动时自动检查更新（每天一次）", 18, 146, 320);
-            chkAutoUpdate.CheckedChanged += delegate
-            {
-                if (loading) return;
-                S.AutoCheckUpdates = chkAutoUpdate.Checked;
-                S.Save();
-            };
-        }
-
-        // ---------- 控件助手 ----------
-        private CheckBox MakeCheck(Control parent, string text, int x, int y, int w)
-        {
-            CheckBox c = new CheckBox();
-            c.Text = text;
-            c.SetBounds(x, y, w, 24);
-            c.ForeColor = Gui.TextPrimary;
-            c.BackColor = Color.Transparent;
-            c.FlatStyle = FlatStyle.System;
-            parent.Controls.Add(c);
-            return c;
-        }
-
-        private void AddColorRow(Control parent, string key, string label, int x, int y)
-        {
-            Label lb = Gui.Label(label, Gui.TextSecondary, 9f, false);
-            lb.SetBounds(x, y + 3, 100, 22);
-            parent.Controls.Add(lb);
-
-            Button b = new Button();
-            b.SetBounds(x + 104, y, 58, 26);
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderSize = 1;
-            b.FlatAppearance.BorderColor = Color.FromArgb(205, 210, 220);
-            b.UseVisualStyleBackColor = false;
-            b.BackColor = GetColor(key);
-            b.Tag = key;
-            b.Cursor = Cursors.Hand;
-            b.Click += ColorClick;
-            parent.Controls.Add(b);
-            swatches[key] = b;
-        }
-
-        private void AddActionButton(Control parent, string text, int x, int y, int w, string action)
-        {
-            Button b = Gui.SecondaryButton(text);
-            b.SetBounds(x, y, w, 34);
-            b.Click += delegate
-            {
-                app.Scheduler.ManualPower(action);
-                RefreshStatus();
-            };
-            parent.Controls.Add(b);
-        }
-
-        private void ColorClick(object sender, EventArgs e)
-        {
-            Button b = (Button)sender;
-            string key = (string)b.Tag;
-            using (ColorDialog dlg = new ColorDialog())
-            {
-                dlg.FullOpen = true;
-                dlg.Color = b.BackColor;
-                if (dlg.ShowDialog(this) == DialogResult.OK)
-                {
-                    b.BackColor = dlg.Color;
-                    SetColor(key, dlg.Color);
-                    Changed();
-                }
-            }
-        }
-
-        private void ApplyPreset(string[] pr)
-        {
-            S.DialBg = pr[1];
-            S.TickColor = pr[2];
-            S.NumberColor = pr[3];
-            S.HandColor = pr[4];
-            S.SecondColor = pr[5];
-            S.HubColor = pr[6];
-            S.HubInnerColor = pr[7];
-            SyncUI();
-            Changed();
-        }
-
-        private void AutostartChanged()
-        {
-            if (loading) return;
-            S.StartWithWindows = chkAuto.Checked;
-            S.StartHidden = chkStartHidden.Checked;
-            TrayApp.SetAutostart(S.StartWithWindows, S.StartHidden);
-            S.Save();
-        }
-
-        private void Changed()
-        {
-            if (loading) return;
-            app.OnSettingsChanged();
-        }
-
-        private void PickDialImage()
-        {
-            using (OpenFileDialog dlg = new OpenFileDialog())
-            {
-                dlg.Title = "选择表盘图片";
-                dlg.Filter = "图片文件|*.png;*.jpg;*.jpeg;*.bmp;*.gif|所有文件|*.*";
-                if (dlg.ShowDialog(this) != DialogResult.OK) return;
-                try
-                {
-                    using (Image probe = Image.FromFile(dlg.FileName)) { }
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show("无法读取该图片：" + ex.Message, "表盘时钟", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                S.DialImage = dlg.FileName;
-                Changed();
-                UpdateDialImageUI();
-            }
-        }
-
-        private void ClearDialImage()
-        {
-            if (string.IsNullOrEmpty(S.DialImage)) return;
-            S.DialImage = "";
-            Changed();
-            UpdateDialImageUI();
-        }
-
-        private void UpdateDialImageUI()
-        {
-            if (btnClearDial == null || lblDialImage == null || pboxDialImage == null) return;
-            bool has = !string.IsNullOrEmpty(S.DialImage) && File.Exists(S.DialImage);
-            if (!has)
-            {
-                lblDialImage.Text = "未使用自定义图片";
-                btnClearDial.Enabled = false;
-                try
-                {
-                    if (pboxDialImage.Image != null)
-                    {
-                        pboxDialImage.Image.Dispose();
-                        pboxDialImage.Image = null;
-                    }
-                }
-                catch { }
-                return;
-            }
-            lblDialImage.Text = Path.GetFileName(S.DialImage);
-            btnClearDial.Enabled = true;
-            try
-            {
-                using (Image tmp = Image.FromFile(S.DialImage))
-                {
-                    if (pboxDialImage.Image != null) pboxDialImage.Image.Dispose();
-                    pboxDialImage.Image = new Bitmap(tmp);
-                }
-            }
-            catch
-            {
-                pboxDialImage.Image = null;
-            }
-        }
-
-        public void ResetAppearance()
-        {
-            Settings d = new Settings();
-            S.DialBg = d.DialBg;
-            S.TickColor = d.TickColor;
-            S.NumberColor = d.NumberColor;
-            S.HandColor = d.HandColor;
-            S.SecondColor = d.SecondColor;
-            S.HubColor = d.HubColor;
-            S.HubInnerColor = d.HubInnerColor;
-            S.Labels = d.Labels;
-            S.FontFamily = d.FontFamily;
-            S.NumberScale = d.NumberScale;
-            S.ShowNumbers = d.ShowNumbers;
-            S.ShowSecond = d.ShowSecond;
-            S.Smooth = d.Smooth;
-            S.HandShadow = d.HandShadow;
-            S.ShowDate = d.ShowDate;
-            S.DateScale = d.DateScale;
-            S.DateFontFamily = d.DateFontFamily;
-            S.DateColor = d.DateColor;
-            SyncUI();
-            Changed();
-        }
-
-        // ---------- 页面切换 ----------
-        public void SelectTab(int index)
-        {
-            if (index < 0 || index > 3) index = 0;
-            currentPage = index;
-            for (int i = 0; i < 4; i++)
-            {
-                bool on = (i == index);
-                pages[i].Visible = on;
-                navs[i].BackColor = on ? Gui.AccentLight : Color.White;
-                navs[i].ForeColor = on ? Gui.Accent : Gui.TextSecondary;
-                navs[i].Font = new Font("Microsoft YaHei UI", 10f, on ? FontStyle.Bold : FontStyle.Regular);
-            }
-            RefreshStatus();
-        }
-
-        // ---------- 数据同步 ----------
-        private Color GetColor(string key)
-        {
-            switch (key)
-            {
-                case "DialBg": return U.Col(S.DialBg, Color.White);
-                case "TickColor": return U.Col(S.TickColor, Color.Black);
-                case "NumberColor": return U.Col(S.NumberColor, Color.Black);
-                case "HandColor": return U.Col(S.HandColor, Color.Black);
-                case "SecondColor": return U.Col(S.SecondColor, Color.Red);
-                case "HubColor": return U.Col(S.HubColor, Color.Black);
-                case "HubInnerColor": return U.Col(S.HubInnerColor, Color.White);
-                case "DateColor":
-                    if (string.IsNullOrEmpty(S.DateColor))
-                        return U.Mix(U.Col(S.NumberColor, Color.Black), U.Col(S.DialBg, Color.White), 0.45f);
-                    return U.Col(S.DateColor, Color.Gray);
-            }
-            return Color.Black;
-        }
-
-        private void SetColor(string key, Color c)
-        {
-            string hex = U.Hex(c);
-            switch (key)
-            {
-                case "DialBg": S.DialBg = hex; break;
-                case "TickColor": S.TickColor = hex; break;
-                case "NumberColor": S.NumberColor = hex; break;
-                case "HandColor": S.HandColor = hex; break;
-                case "SecondColor": S.SecondColor = hex; break;
-                case "HubColor": S.HubColor = hex; break;
-                case "HubInnerColor": S.HubInnerColor = hex; break;
-                case "DateColor": S.DateColor = hex; break;
-            }
-        }
-
-        private void SyncUI()
-        {
-            loading = true;
-            try
-            {
-                foreach (KeyValuePair<string, Button> kv in swatches)
-                {
-                    kv.Value.BackColor = GetColor(kv.Key);
-                }
-                for (int i = 0; i < 12; i++)
-                {
-                    string v = S.Labels[i] == null ? "" : S.Labels[i];
-                    if (labelBoxes[i].Text != v) labelBoxes[i].Text = v;
-                }
-                int fi = cboFont.FindStringExact(S.FontFamily);
-                if (fi < 0)
-                {
-                    cboFont.Items.Add(S.FontFamily);
-                    fi = cboFont.Items.Count - 1;
-                }
-                cboFont.SelectedIndex = fi;
-                numScale.Value = U.Clamp(S.NumberScale, (int)numScale.Minimum, (int)numScale.Maximum);
-
-                int dfi = 0;
-                if (!string.IsNullOrEmpty(S.DateFontFamily))
-                {
-                    int found = cboDateFont.FindStringExact(S.DateFontFamily);
-                    if (found > 0) dfi = found;
-                }
-                cboDateFont.SelectedIndex = dfi;
-                numDateScale.Value = U.Clamp(S.DateScale > 0 ? S.DateScale : 100,
-                    (int)numDateScale.Minimum, (int)numDateScale.Maximum);
-                chkNumbers.Checked = S.ShowNumbers;
-                chkSecond.Checked = S.ShowSecond;
-                chkSmooth.Checked = S.Smooth;
-                chkShadow.Checked = S.HandShadow;
-                chkTopMost.Checked = S.AlwaysOnTop;
-                chkDate.Checked = S.ShowDate;
-                chkLock.Checked = S.LockPosition;
-
-                int size = S.WinW > 0 ? S.WinW : (int)(540 * Program.UiScale);
-                numSize.Value = U.Clamp(size, (int)numSize.Minimum, (int)numSize.Maximum);
-
-                chkReminder.Checked = S.ReminderEnabled;
-                dtpReminder.Value = DateTime.Today.AddHours(U.Clamp(S.ReminderHour, 0, 23)).AddMinutes(U.Clamp(S.ReminderMinute, 0, 59));
-                numAdvance.Value = U.Clamp(S.ReminderAdvance, 0, 180);
-                txtReminder.Text = S.ReminderText == null ? "" : S.ReminderText;
-                chkPopup.Checked = S.ReminderPopup;
-
-                chkPower.Checked = S.PowerEnabled;
-                int ai = cboPowerAction.FindStringExact(S.PowerAction);
-                cboPowerAction.SelectedIndex = ai < 0 ? 0 : ai;
-                dtpPower.Value = DateTime.Today.AddHours(U.Clamp(S.PowerHour, 0, 23)).AddMinutes(U.Clamp(S.PowerMinute, 0, 59));
-
-                chkAuto.Checked = S.StartWithWindows;
-                chkStartHidden.Checked = S.StartHidden;
-                chkCloseToTray.Checked = S.CloseToTray;
-                chkAutoUpdate.Checked = S.AutoCheckUpdates;
-                chkShowNotes.Checked = S.ShowNotesOnStart;
-
-                UpdateDialImageUI();
-            }
-            finally
-            {
-                loading = false;
-            }
-        }
-
-        public void ReloadUI()
-        {
-            SyncUI();
-            RefreshStatus();
-        }
-
-        public void RefreshStatus()
-        {
-            if (lblPowerNext == null) return;
-            if (!S.PowerEnabled)
-            {
-                lblPowerNext.Text = "定时未启用";
-                return;
-            }
-            DateTime now = DateTime.Now;
-            DateTime t = DateTime.Today.AddHours(U.Clamp(S.PowerHour, 0, 23)).AddMinutes(U.Clamp(S.PowerMinute, 0, 59));
-            if (t <= now) t = t.AddDays(1);
-            string day = t.Date == DateTime.Today ? "今天" : (t.Date == DateTime.Today.AddDays(1) ? "明天" : t.ToString("M月d日"));
-            lblPowerNext.Text = "下一次触发：" + day + " " + t.ToString("HH:mm") + "（" + S.PowerAction + "）";
-        }
-
-        protected override void OnActivated(EventArgs e)
-        {
-            base.OnActivated(e);
-            RefreshStatus();
         }
     }
 }
